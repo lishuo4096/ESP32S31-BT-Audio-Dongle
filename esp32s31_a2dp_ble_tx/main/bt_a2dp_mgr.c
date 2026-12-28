@@ -142,6 +142,17 @@ static uint8_t                s_hb_bounce_retry = 0u;
 static esp_bd_addr_t          s_hb_bounce_bda = { 0 };
 static int64_t                s_hb_bounce_last_us = 0;
 static esp_bd_addr_t          s_hb_bounce_last_bda = { 0 };
+static uint8_t                s_hb_bounce_btc_id = 0u;
+static uint8_t                s_hb_bounce_info[20] = { 0 };
+
+#if CONFIG_BT_HFP_AG_ENABLE
+/* Proactive HFP AG SLC battery probe: when TX initiates A2DP (manual connect or
+ * Master takeover), many speakers/headsets wait for AG to open HFP SLC before sending
+ * AT+XAPL / AT+IPHONEACCEV / AT+BIEV battery reports. Zero SCO audio is ever opened. */
+static volatile bool          s_hfp_slc_conn = false;
+static volatile int64_t       s_hfp_probe_due_us = 0;
+static esp_bd_addr_t          s_hfp_probe_bda = { 0 };
+#endif
 
 static void ar_load_nvs(void)
 {
@@ -697,11 +708,21 @@ static void apply_negotiated_cfg(const esp_a2d_mcc_t *mcc)
                 else s_st.bitrate_bps = is_44 ? 303000u : 330000u;
                 break;
             }
-            case BT_VENDOR_LHDCV5:
+            case BT_VENDOR_LHDCV5: {
                 s_st.active_codec = BT_CODEC_LHDCV5;
                 s_st.lhdc_bit_depth = vcfg.bit_depth ? vcfg.bit_depth : 24u;
+                /* Respect peer's negotiated LHDC-V5 max bitrate ceiling (raw_info[10] bits 5:4) */
+                const uint8_t max_br = (uint8_t)(vcfg.raw_info[10] & 0x30u);
+                uint8_t max_q = 8u; /* 1000 kbps */
+                if (max_br == BT_LHDCV5_MAXBR_400K)      max_q = 5u; /* 400 kbps */
+                else if (max_br == BT_LHDCV5_MAXBR_500K) max_q = 6u; /* 500 kbps */
+                else if (max_br == BT_LHDCV5_MAXBR_900K) max_q = 7u; /* 900 kbps */
+                if (s_st.lhdc_quality != 13u && s_st.lhdc_quality > max_q) {
+                    s_st.lhdc_quality = max_q;
+                }
                 s_st.bitrate_bps = lhdc_quality_to_bps(s_st.lhdc_quality);
                 break;
+            }
             case BT_VENDOR_APTX_HD:
                 s_st.active_codec = BT_CODEC_APTX_HD;
                 s_st.bitrate_bps = (s_st.sample_rate_hz == 44100u) ? 529200u : 576000u;
@@ -788,6 +809,79 @@ static void apply_negotiated_cfg(const esp_a2d_mcc_t *mcc)
     }
 }
 
+/* Intersect requested LDAC params with peer's live discovered LDAC SEP (if present). */
+static void build_ldac_info_for_peer(uint32_t req_hz, uint8_t out_vinfo[20])
+{
+    uint8_t peer_sf = BT_LDAC_SF_ALL_96K;
+    uint8_t peer_cm = BT_LDAC_CM_ALL;
+    bt_a2dp_peer_sep_info_t seps[BT_A2DP_MAX_PEER_SEPS];
+    const size_t n = bt_a2dp_ldac_get_peer_seps(seps, BT_A2DP_MAX_PEER_SEPS);
+    for (size_t i = 0; i < n; i++) {
+        if (seps[i].valid && seps[i].vendor_id == BT_VENDOR_LDAC) {
+            if (seps[i].raw_info[9] & BT_LDAC_SF_ALL_96K) {
+                peer_sf = (uint8_t)(seps[i].raw_info[9] & BT_LDAC_SF_ALL_96K);
+            }
+            if (seps[i].raw_info[10] & BT_LDAC_CM_ALL) {
+                peer_cm = (uint8_t)(seps[i].raw_info[10] & BT_LDAC_CM_ALL);
+            }
+            break;
+        }
+    }
+    uint8_t sf = req_hz ? (uint8_t)(bt_a2dp_ldac_hz_to_sf_bit(req_hz) & peer_sf) : 0u;
+    if (sf == 0u) {
+        if (peer_sf & BT_LDAC_SF_96000)      sf = BT_LDAC_SF_96000;
+        else if (peer_sf & BT_LDAC_SF_88200) sf = BT_LDAC_SF_88200;
+        else if (peer_sf & BT_LDAC_SF_48000) sf = BT_LDAC_SF_48000;
+        else if (peer_sf & BT_LDAC_SF_44100) sf = BT_LDAC_SF_44100;
+        else                                 sf = BT_LDAC_SF_48000;
+    }
+    uint8_t cm = (peer_cm & BT_LDAC_CM_STEREO) ? BT_LDAC_CM_STEREO
+               : ((peer_cm & BT_LDAC_CM_DUAL) ? BT_LDAC_CM_DUAL : BT_LDAC_CM_MONO);
+    bt_a2dp_vendor_build_ldac_info(out_vinfo, sf, cm);
+}
+
+/* Intersect requested LHDC-V5 params with peer's live discovered LHDC-V5 SEP (if present).
+ * Critical for 16-bit / 48 kHz-only LHDC-V5 sinks (e.g. Xiaomi Speaker-0995: SF=0x30, B10=0x24)! */
+static void build_lhdcv5_info_for_peer(uint32_t req_hz, uint8_t out_vinfo[20])
+{
+    uint8_t peer_sf = BT_LHDCV5_SF_ALL_96K;
+    uint8_t peer_bits = BT_LHDCV5_BITS_24 | BT_LHDCV5_BITS_16;
+    uint8_t peer_maxbr = BT_LHDCV5_MAXBR_1000K;
+    bt_a2dp_peer_sep_info_t seps[BT_A2DP_MAX_PEER_SEPS];
+    const size_t n = bt_a2dp_ldac_get_peer_seps(seps, BT_A2DP_MAX_PEER_SEPS);
+    for (size_t i = 0; i < n; i++) {
+        if (seps[i].valid && seps[i].vendor_id == BT_VENDOR_LHDCV5) {
+            if (seps[i].raw_info[9] & BT_LHDCV5_SF_ALL_96K) {
+                peer_sf = (uint8_t)(seps[i].raw_info[9] & BT_LHDCV5_SF_ALL_96K);
+            }
+            if (seps[i].raw_info[10] & (BT_LHDCV5_BITS_24 | BT_LHDCV5_BITS_16)) {
+                peer_bits = (uint8_t)(seps[i].raw_info[10] & (BT_LHDCV5_BITS_24 | BT_LHDCV5_BITS_16));
+            }
+            peer_maxbr = (uint8_t)(seps[i].raw_info[10] & 0x30u);
+            break;
+        }
+    }
+
+    uint32_t want_hz = req_hz;
+    if (want_hz == 0u) {
+        want_hz = (s_usb_rate_hz == 44100u || s_usb_rate_hz == 48000u || s_usb_rate_hz == 96000u)
+                      ? s_usb_rate_hz : 96000u;
+    }
+    uint8_t want_sf = BT_LHDCV5_SF_96000;
+    if (want_hz == 44100u)      want_sf = BT_LHDCV5_SF_44100;
+    else if (want_hz == 48000u) want_sf = BT_LHDCV5_SF_48000;
+
+    uint8_t sf = (uint8_t)(want_sf & peer_sf);
+    if (sf == 0u) {
+        if (peer_sf & BT_LHDCV5_SF_96000)      sf = BT_LHDCV5_SF_96000;
+        else if (peer_sf & BT_LHDCV5_SF_48000) sf = BT_LHDCV5_SF_48000;
+        else if (peer_sf & BT_LHDCV5_SF_44100) sf = BT_LHDCV5_SF_44100;
+        else                                   sf = BT_LHDCV5_SF_48000;
+    }
+    const uint8_t bits = (peer_bits & BT_LHDCV5_BITS_24) ? BT_LHDCV5_BITS_24 : BT_LHDCV5_BITS_16;
+    bt_a2dp_vendor_build_lhdcv5_info(out_vinfo, sf, bits, peer_maxbr);
+}
+
 static void execute_pending_reconfig(void)
 {
     bt_reconfig_req_t req;
@@ -819,27 +913,16 @@ static void execute_pending_reconfig(void)
     memset(fb_info, 0, sizeof(fb_info));
 
     if (req.codec == BT_CODEC_LDAC) {
-        const uint32_t target_hz = req.rate_hz ? req.rate_hz : 96000u;
-        uint8_t sf = bt_a2dp_ldac_hz_to_sf_bit(target_hz);
-        if (sf == 0u) sf = BT_LDAC_SF_48000;
         portENTER_CRITICAL(&s_mgr_mux);
         s_st.ldac_eqmid = req.eqmid;
         portEXIT_CRITICAL(&s_mgr_mux);
-        bt_a2dp_vendor_build_ldac_info(vinfo, sf, BT_LDAC_CM_STEREO);
+        build_ldac_info_for_peer(req.rate_hz, vinfo);
         fb_btc_id = BTC_AV_CODEC_LDAC;
         memcpy(fb_info, vinfo, 20u);
         have_fb = true;
-        err = direct_reconnect ? ESP_OK : bt_a2dp_ldac_set_pref_cfg(conn_hdl, sf, BT_LDAC_CM_STEREO);
+        err = direct_reconnect ? ESP_OK : bt_a2dp_ldac_set_pref_cfg(conn_hdl, vinfo[9], vinfo[10]);
     } else if (req.codec == BT_CODEC_LHDCV5) {
-        uint32_t target_hz = req.rate_hz;
-        if (target_hz == 0u) {
-            target_hz = (s_usb_rate_hz == 44100u || s_usb_rate_hz == 48000u || s_usb_rate_hz == 96000u)
-                            ? s_usb_rate_hz : 96000u;
-        }
-        uint8_t sf = BT_LHDCV5_SF_96000;
-        if (target_hz == 44100u) sf = BT_LHDCV5_SF_44100;
-        else if (target_hz == 48000u) sf = BT_LHDCV5_SF_48000;
-        bt_a2dp_vendor_build_lhdcv5_info(vinfo, sf, BT_LHDCV5_BITS_24, BT_LHDCV5_MAXBR_1000K);
+        build_lhdcv5_info_for_peer(req.rate_hz, vinfo);
         fb_btc_id = BTC_AV_CODEC_LHDCV5;
         memcpy(fb_info, vinfo, 20u);
         have_fb = true;
@@ -1118,18 +1201,25 @@ static void mgr_task(void *arg)
                     }
 
                     bool do_conn = false;
+                    uint8_t hb_btc = 0u;
+                    uint8_t hb_info[20] = { 0 };
                     portENTER_CRITICAL(&s_mgr_mux);
                     if (s_hb_bounce_active &&
                         s_st.link_state == BT_LINK_IDLE &&
                         !bt_le_audio_tx_is_busy()) {
                         s_st.link_state = BT_LINK_CONNECTING;
                         memcpy(s_st.peer_bda, bda, ESP_BD_ADDR_LEN);
+                        hb_btc = s_hb_bounce_btc_id;
+                        memcpy(hb_info, s_hb_bounce_info, sizeof(hb_info));
                         do_conn = true;
                     }
                     portEXIT_CRITICAL(&s_mgr_mux);
 
                     if (do_conn) {
                         update_led_from_state();
+                        if (hb_btc != 0u) {
+                            bt_a2dp_ext_set_next_connect_pref(hb_btc, hb_info);
+                        }
                         (void)esp_bt_gap_set_page_timeout(BT_PAGE_TOUT_AUTORECONN);
                         mgr_log("[A2DP] LDAC/LHDC Master takeover -> TX paging %s (try %u/%u)...",
                                 bstr, (unsigned)(retry + 1u), (unsigned)HB_BOUNCE_MAX_TRIES);
@@ -1146,6 +1236,36 @@ static void mgr_task(void *arg)
                 }
             }
         }
+
+        /* Proactive HFP AG SLC battery probe: if peer didn't open HFP SLC passively within
+         * 1.5 s after A2DP connect (typical when TX is Initiator / Master), open SLC once
+         * so peer sends AT+XAPL / AT+IPHONEACCEV / AT+BIEV battery telemetry (zero SCO). */
+#if CONFIG_BT_HFP_AG_ENABLE
+        if (s_st.initialized &&
+            s_hfp_probe_due_us > 0 &&
+            !s_hfp_slc_conn &&
+            !s_hb_bounce_active &&
+            !bt_le_audio_tx_is_busy() &&
+            esp_timer_get_time() >= s_hfp_probe_due_us) {
+            esp_bd_addr_t hfp_bda;
+            bool do_hfp = false;
+            portENTER_CRITICAL(&s_mgr_mux);
+            if (s_hfp_probe_due_us > 0 &&
+                s_st.link_state == BT_LINK_CONNECTED &&
+                !s_hfp_slc_conn) {
+                s_hfp_probe_due_us = 0;
+                memcpy(hfp_bda, s_hfp_probe_bda, ESP_BD_ADDR_LEN);
+                do_hfp = true;
+            } else {
+                s_hfp_probe_due_us = 0;
+            }
+            portEXIT_CRITICAL(&s_mgr_mux);
+            if (do_hfp) {
+                const esp_err_t herr = esp_hf_ag_slc_connect(hfp_bda);
+                ESP_LOGI(TAG, "Proactive HFP AG SLC connect (battery probe): %s", esp_err_to_name(herr));
+            }
+        }
+#endif
 
         /* Optional Active Master Auto-Reconnect tick (OFF by default when CONNECTABLE is ON) */
         if (s_st.initialized &&
@@ -1392,6 +1512,8 @@ static void bt_a2d_cb(esp_a2d_cb_event_t event, esp_a2d_cb_param_t *param)
                 (memcmp(s_hb_bounce_last_bda, s_st.peer_bda, ESP_BD_ADDR_LEN) == 0);
 
             if (acl_role == 1 && is_hb_codec && !recent_hb && !bt_le_audio_tx_is_busy()) {
+                bt_a2dp_vendor_cfg_t cur_vcfg = { 0 };
+                const bool have_vcfg = bt_a2dp_vendor_get_negotiated_cfg(&cur_vcfg);
                 portENTER_CRITICAL(&s_mgr_mux);
                 s_hb_bounce_active = true;
                 s_hb_bounce_phase = HB_PHASE_DROP;
@@ -1400,14 +1522,33 @@ static void bt_a2d_cb(esp_a2d_cb_event_t event, esp_a2d_cb_param_t *param)
                 memcpy(s_hb_bounce_bda, s_st.peer_bda, ESP_BD_ADDR_LEN);
                 s_hb_bounce_last_us = now_us;
                 memcpy(s_hb_bounce_last_bda, s_st.peer_bda, ESP_BD_ADDR_LEN);
+                s_hb_bounce_btc_id = 0u;
+                memset(s_hb_bounce_info, 0, sizeof(s_hb_bounce_info));
+                if (have_vcfg) {
+                    s_hb_bounce_btc_id = bt_a2dp_vendor_to_btc_id(cur_vcfg.raw_info);
+                    memcpy(s_hb_bounce_info, cur_vcfg.raw_info, sizeof(s_hb_bounce_info));
+                }
+#if CONFIG_BT_HFP_AG_ENABLE
+                s_hfp_probe_due_us = 0;
+#endif
                 portEXIT_CRITICAL(&s_mgr_mux);
                 mgr_log("[A2DP] High-bitrate %s in SLAVE role -> taking over as native Master...",
                         bt_codec_kind_str(s_st.active_codec));
                 if (s_mgr_task) {
                     xTaskNotify(s_mgr_task, MGR_EVT_HB_BOUNCE, eSetBits);
                 }
-            } else if (s_mgr_task) {
-                xTaskNotify(s_mgr_task, MGR_EVT_CHECK_STREAM, eSetBits);
+            } else {
+#if CONFIG_BT_HFP_AG_ENABLE
+                if (!s_hfp_slc_conn) {
+                    portENTER_CRITICAL(&s_mgr_mux);
+                    memcpy(s_hfp_probe_bda, s_st.peer_bda, ESP_BD_ADDR_LEN);
+                    s_hfp_probe_due_us = now_us + 1500000LL;
+                    portEXIT_CRITICAL(&s_mgr_mux);
+                }
+#endif
+                if (s_mgr_task) {
+                    xTaskNotify(s_mgr_task, MGR_EVT_CHECK_STREAM, eSetBits);
+                }
             }
         } else if (param->conn_stat.state == ESP_A2D_CONNECTION_STATE_DISCONNECTED) {
             const bool was_ar = s_ar_in_flight;
@@ -1425,6 +1566,9 @@ static void bt_a2d_cb(esp_a2d_cb_event_t event, esp_a2d_cb_param_t *param)
             s_st.peer_name[0] = '\0';
             s_st.peer_cod = 0u;
             s_st.peer_battery_pct = 0xFFu;
+#if CONFIG_BT_HFP_AG_ENABLE
+            s_hfp_probe_due_us = 0;
+#endif
             s_reconf.pending = false;
             bt_a2dp_ldac_ext_clear_negotiated_cfg();
             (void)esp_bt_gap_set_page_timeout(BT_PAGE_TOUT_NORMAL);
@@ -1849,9 +1993,15 @@ static void bt_hf_ag_cb(esp_hf_cb_event_t event, esp_hf_cb_param_t *param)
 {
     switch (event) {
     case ESP_HF_CONNECTION_STATE_EVT:
-        if (param->conn_stat.state == ESP_HF_CONNECTION_STATE_SLC_CONNECTED) {
-            ESP_LOGI(TAG, "HFP AG SLC connected (passive battery monitor)");
+        if (param->conn_stat.state == ESP_HF_CONNECTION_STATE_CONNECTED ||
+            param->conn_stat.state == ESP_HF_CONNECTION_STATE_SLC_CONNECTED) {
+            s_hfp_probe_due_us = 0;
+            if (param->conn_stat.state == ESP_HF_CONNECTION_STATE_SLC_CONNECTED) {
+                s_hfp_slc_conn = true;
+                ESP_LOGI(TAG, "HFP AG SLC connected (battery monitor active)");
+            }
         } else if (param->conn_stat.state == ESP_HF_CONNECTION_STATE_DISCONNECTED) {
+            s_hfp_slc_conn = false;
             s_st.peer_battery_pct = 0xFFu;
         }
         break;
@@ -2167,18 +2317,13 @@ esp_err_t bt_a2dp_mgr_connect_with_codec(const esp_bd_addr_t bda, bt_codec_kind_
     uint8_t btc_id = 0u;
 
     if (codec == BT_CODEC_LDAC) {
-        uint8_t sf = bt_a2dp_ldac_hz_to_sf_bit(rate_hz ? rate_hz : 96000u);
-        if (sf == 0u) sf = BT_LDAC_SF_48000;
         portENTER_CRITICAL(&s_mgr_mux);
         s_st.ldac_eqmid = eqmid;
         portEXIT_CRITICAL(&s_mgr_mux);
-        bt_a2dp_vendor_build_ldac_info(info, sf, BT_LDAC_CM_STEREO);
+        build_ldac_info_for_peer(rate_hz, info);
         btc_id = BTC_AV_CODEC_LDAC;
     } else if (codec == BT_CODEC_LHDCV5) {
-        uint8_t sf = BT_LHDCV5_SF_96000;
-        if (rate_hz == 44100u) sf = BT_LHDCV5_SF_44100;
-        else if (rate_hz == 48000u) sf = BT_LHDCV5_SF_48000;
-        bt_a2dp_vendor_build_lhdcv5_info(info, sf, BT_LHDCV5_BITS_24, BT_LHDCV5_MAXBR_1000K);
+        build_lhdcv5_info_for_peer(rate_hz, info);
         btc_id = BTC_AV_CODEC_LHDCV5;
     } else if (codec == BT_CODEC_APTX_HD) {
         bt_a2dp_vendor_build_aptx_hd_info(info, (rate_hz == 44100u) ? BT_APTX_SF_44100 : BT_APTX_SF_48000);

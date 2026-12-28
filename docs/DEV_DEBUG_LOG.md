@@ -670,3 +670,16 @@
   - TX（`esp32s31_a2dp_ble_tx.bin`, `2,643,040 B`, CRC32 `0xB9268614`）与 RX（`esp32s31_a2dp_ble_rx.bin`, `2,544,608 B`）均零告警通过；
   - TX 已通过免拆 USB IAP 刷入 `ota_0`，`COM87` 启动日志确认 `Modular DSP V2.3 ready (TPT-SVF + MaxxBass + 1.5ms Lookahead)`，空闲内部 SRAM **`188,899 B`（184.5 KB）**、`paniclog` 为空；
   - **96 kHz 实机压测**：开启 MaxxBass + 1.5 ms 真前瞻限幅器实测总 DSP 耗时仅 **`avg=91 us / max=106 us`**（占 Core 0 仅 `9.1%`，Core 0 总占用 `15.1%`，Core 1 `0.1%`，温度 `48.2 ℃`）。
+
+### 2026-12-28 17:55 — 修复 Xiaomi Speaker-0995 切 LHDC-V5 触发 Core 0 `TASK_WDT` 死循环重启与 Master 接管后电量丢失
+- **问题现象（用户真机反馈）**：连接 `Xiaomi Speaker-0995`（`50:4F:3B:9A:BD:E1`，`SEID 4: LHDC-V5 SF=0x30 [44.1k 48k], B10=0x24 [仅 16-bit、最高 500 kbps]`）后：① 无论是 UI 还是 CLI 切换 `codec lhdc` 均直接触发 Core 0 看门狗重启；② 与 `DaiLing G4` 不同，该音箱未能显示 HFP 电量。
+- **根因定位（`addr2line` 解码 `RTC_NOINIT` Panic Log + 实时日志铁证）**：
+  1. **Core 0 死循环（`MEPC=0x40027958`, `Reset: TASK_WDT (6)`）**：`execute_pending_reconfig()` 与 `bt_a2dp_mgr_connect_with_codec()` 此前硬编码下发 LHDC-V5 `96 kHz / 24-bit` 偏好，被仅支持 `48 kHz / 16-bit` 的 `Xiaomi Speaker-0995` 拒配；随后 Bluedroid `bta_av_co_audio_peer_supports_codec()` 在未匹配对端 SEP 时递增 `cur_seid++` 并调用 `bta_av_co_audio_codec_reset_unlocked()`，而后者看到 `codec_pref_cfg` 仍有效又将 `cur_seid` 重置回本地 LHDC SEP 索引（`3 -> 4 -> 3 -> 4...`），导致 Core 0 `btc_task` 永久死循环直至 5 秒 WDT 复位；
+  2. **Master 接管降级 + 电量消失**：`Xiaomi Speaker-0995` 初始主动连入 TX（Slave）时走的是 LHDC-V5 且已通过被动 HFP AG 上报 **`[HFP-AG] Peer battery -> 100%`**；随后 TX 为高码率编码执行 Master 接管断链重连，但此前接管未携带原编码偏好（导致回连优先命中 SEID 1 降级为 AAC），且被动 HFP AG 在 TX 作为主动 Initiator 时不会主动发起 SLC，致使音箱不再上报电量。
+- **修复内容**：
+  - [bta_av_co.c](file:///C:/Users/lishuo/Desktop/Vscode/Embedded/esp-idf/esp32s31_audio_dev/esp32s31_a2dp_ble_tx/components/bt_ldac_ext/bluedroid_patch/bta_av_co.c)：在 `bta_av_co_audio_peer_supports_codec()` 中当显式 `codec_pref_cfg.id != BTC_AV_CODEC_NONE` 且对端无匹配 SEP 时立即 `return FALSE`（不再进入 `codec_reset_unlocked()` 乒乓循环），并在 `peer_supports_codec` 与 `peer_src_supports_codec` 双函数补充 `iter++ < BTA_AV_MAX_SEPS` 硬上限；
+  - [bt_a2dp_mgr.c](file:///C:/Users/lishuo/Desktop/Vscode/Embedded/esp-idf/esp32s31_audio_dev/esp32s31_a2dp_ble_tx/main/bt_a2dp_mgr.c)：新增 `build_lhdcv5_info_for_peer()` / `build_ldac_info_for_peer()` 按对端真实 SEP 取采样率 / 位深（24/16-bit）/ 最高码率上限（`max_br`）交集；在 `apply_negotiated_cfg()` 中将 LHDC 编码器初始档位按对端 `max_br` 钳位（500k 音箱自动落 500 kbps）；Master 接管（`MGR_EVT_HB_BOUNCE`）保存并透传原协商编码；A2DP 建链 1.5 s 后若 HFP SLC 尚未被动建立则主动调用一次 `esp_hf_ag_slc_connect()` 获取电量（全程零 SCO）。
+- **实机验证（`esp32s31_a2dp_ble_tx.bin` `2,644,096 B`, CRC32 `0x39A43B05` -> `ota_0`，✅ PASS）**：
+  - `Xiaomi Speaker-0995` 接入后自动完成 Master 接管并直接锁定 **`LHDC-V5 @ 48000 Hz, 16-bit, 500000 bps (role=MASTER)`**；
+  - 1.5 s 后触发 `Proactive HFP AG SLC connect (battery probe): ESP_OK` → 立即收到 **`[HFP-AG] Peer battery -> 100%`**；
+  - 连续实测 `codec aac` ↔ `codec lhdc` 及超范围压测 `codec lhdc 96000` 均秒级成功返回 `Codec reconfig status=0` 并安全钳位至 `48 kHz / 16-bit / 500 kbps`，`paniclog` 为空。

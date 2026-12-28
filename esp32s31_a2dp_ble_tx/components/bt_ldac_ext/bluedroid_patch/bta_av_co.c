@@ -1835,7 +1835,8 @@ static BOOLEAN bta_av_co_audio_peer_supports_codec(tBTA_AV_CO_PEER *p_peer, UINT
     FUNC_TRACE();
 
 #if (BTC_AV_EXT_CODEC == TRUE)
-    while (bta_av_co_cb.cur_seid < BTA_AV_MAX_SEPS) {
+    UINT8 iter = 0;
+    while (bta_av_co_cb.cur_seid < BTA_AV_MAX_SEPS && iter++ < BTA_AV_MAX_SEPS) {
 #endif
         for (index = 0; index < p_peer->num_sup_snks; index++) {
             if (p_peer->snks[index].codec_type == bta_av_co_cb.codec_cfg.id) {
@@ -1865,6 +1866,14 @@ static BOOLEAN bta_av_co_audio_peer_supports_codec(tBTA_AV_CO_PEER *p_peer, UINT
             }
         }
 #if (BTC_AV_EXT_CODEC == TRUE)
+#if (BTC_AV_SRC_INCLUDED == TRUE)
+        /* If an explicit preferred codec config was set and no peer sink matched it,
+         * stop immediately! Calling codec_reset_unlocked() here would reset cur_seid
+         * back to the preferred local SEP index and spin forever (Core 0 TASK_WDT). */
+        if (bta_av_co_cb.codec_pref_cfg.id != BTC_AV_CODEC_NONE) {
+            return FALSE;
+        }
+#endif
         if (bta_av_co_cb.cur_seid + 1 >= BTA_AV_MAX_SEPS) {
             bta_av_co_cb.cur_seid = 0;
             bta_av_co_audio_codec_reset_unlocked();
@@ -1893,7 +1902,8 @@ static BOOLEAN bta_av_co_audio_peer_src_supports_codec(tBTA_AV_CO_PEER *p_peer, 
     FUNC_TRACE();
 
 #if (BTC_AV_EXT_CODEC == TRUE)
-    while (bta_av_co_cb.cur_seid < BTA_AV_MAX_SEPS) {
+    UINT8 iter = 0;
+    while (bta_av_co_cb.cur_seid < BTA_AV_MAX_SEPS && iter++ < BTA_AV_MAX_SEPS) {
         bta_av_co_audio_codec_reset_unlocked();
         for (index = 0; index < p_peer->num_sup_srcs; index++) {
             if (p_peer->srcs[index].codec_type == bta_av_co_cb.codec_cfg.id) {
