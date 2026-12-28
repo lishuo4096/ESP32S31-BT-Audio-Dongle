@@ -1,0 +1,13 @@
+idf_component_register(
+    SRCS
+        "bootloader_start.c"
+        "../../components/s31_iap_shared/s31_iap_boot.c"
+    INCLUDE_DIRS
+        "."
+        "../../components/s31_iap_shared/include"
+    REQUIRES
+        bootloader_support
+        spi_flash
+        esp_rom
+        log
+)

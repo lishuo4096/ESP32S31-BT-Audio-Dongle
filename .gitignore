@@ -1,0 +1,14 @@
+build/
+build-*/
+managed_components/
+sdkconfig.old
+__pycache__/
+*.pyc
+*.o
+*.a
+*.elf
+*.map
+*.bin
+.vscode/
+.DS_Store
+Thumbs.db

@@ -1,0 +1,31 @@
+idf_component_register(
+    SRCS
+        "app_main.c"
+        "status_led.c"
+        "slot_manager.c"
+        "tf_firmware.c"
+        "iap_protocol.c"
+        "cdc_console.c"
+        "usb_composite.c"
+    INCLUDE_DIRS
+        "."
+    REQUIRES
+        s31_iap_shared
+        app_update
+        bootloader_support
+        esp_partition
+        spi_flash
+        esp_psram
+        nvs_flash
+        mbedtls
+        sdmmc
+        fatfs
+        wear_levelling
+        vfs
+        esp_driver_gpio
+        esp_driver_sdmmc
+        esp_mm
+        esp_driver_rmt
+        esp_tinyusb
+        led_strip
+)

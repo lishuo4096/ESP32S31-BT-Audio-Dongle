@@ -1,0 +1,54 @@
+menu "ESP32-S31 UAC2 A2DP TX Dongle"
+
+    config UAC2_USB_VID
+        hex "USB Vendor ID (VID)"
+        default 0x303A
+        help
+            USB Vendor ID reported in the Device Descriptor (Espressif 0x303A).
+
+    config UAC2_USB_PID
+        hex "USB Product ID (PID)"
+        default 0x7002
+        help
+            USB Product ID reported in the Device Descriptor (0x7001 = TX, 0x7002 = RX).
+
+    config UAC2_MANUFACTURER_NAME
+        string "USB Manufacturer String"
+        default "Espressif / ESP32-S31 Audio"
+
+    config UAC2_PRODUCT_NAME
+        string "USB Product String"
+        default "ESP32S31 USB Dongle RX"
+
+    config UAC2_SERIAL_PREFIX
+        string "USB Serial Number Prefix"
+        default "S31RX"
+        help
+            Combined with the chip base MAC address to form a unique USB serial string.
+
+    config UAC2_SUPPORT_44K1_FAMILY
+        bool "Enable 44.1 kHz clock family (44.1 / 88.2 kHz)"
+        default y
+        help
+            Adds 44100/88200 Hz (HS) and 44100 Hz (FS) alongside 48000/96000 Hz.
+
+    config UAC2_CAPTURE_AS_MIC
+        bool "Report capture terminal as Microphone (0x0201) instead of Line Connector (0x0603)"
+        default n
+
+    config UAC2_PLAY_AS_SPEAKER
+        bool "Report playback terminal as Speaker (0x0301) instead of Headphone (0x0302)"
+        default n
+
+    config UAC2_DIAG_INTERVAL_MS
+        int "Periodic UART0 diagnostic heartbeat interval (ms, 0 to disable)"
+        range 0 60000
+        default 0
+
+    config UAC2_USB_INTR_LEVEL2
+        bool "Raise USB OTG HS interrupt to Level 2 via esp_intr_alloc wrapper"
+        default y
+        help
+            Wraps esp_intr_alloc so ETS_USB_OTGHS_INTR_SOURCE uses level 2 IRQ.
+
+endmenu
