@@ -4,11 +4,9 @@ English | [简体中文](README_CN.md)
 
 **Open-source, single-chip ESP32-S31 USB-C Hi-Res Bluetooth Audio Dongle firmware featuring Classic A2DP + BLE Audio (LE Audio TWS) dual-mode operation, a complete 9-codec encoder/decoder suite up to 96 kHz / 24-bit, a real-time 9-module Cytomic TPT-SVF floating-point DSP engine, and a driverless WinUSB IAP bootloader.**
 
+> **Quick Try on Your Own ESP32-S31 Module:** This repository is currently a **firmware-only project**. Simply flash the prebuilt firmware (or build from source) onto any ESP32-S31 module / development board with USB OTG High-Speed (8 MB Flash + 16 MB PSRAM) to immediately evaluate the full USB Bluetooth Audio Dongle experience. *(Dedicated open-source hardware PCB v2.0 is currently in prototyping and will be released separately.)*
+>
 > **Companion Windows Desktop Control App:** [ESP32S31-Audio-Studio](https://github.com/lishuo4096/ESP32S31-Audio-Studio) (real-time visual DSP rack, codec/bitrate control, LE Audio toggle, battery tray icon, and one-click firmware updater).
-
-<p align="center">
-  <img src="docs/PCB实拍.jpg" alt="ESP32-S31 USB Audio Dongle Hardware" width="680"/>
-</p>
 
 ---
 
@@ -60,21 +58,20 @@ Runs in IRAM on Core 0 scalar RV32F (`avg ~91–152 us @ 96 kHz` per 1 ms block;
 
 ---
 
-## 📊 Verified Real-Music Loopback Benchmark (TX → RX, 360 MHz)
+## 📊 Real-Music Dual-End CPU & DSP Load Benchmark (360 MHz, Full DSP ON)
 
-Measured end-to-end with WASAPI Exclusive 24-bit loopback on real rock music (*Escape Plan — 10,000 Sorrows* chorus, full report in [docs/REAL_MUSIC_CODEC_BENCHMARK.md](docs/REAL_MUSIC_CODEC_BENCHMARK.md)):
+Measured live on TX ↔ RX loopback playing real dense rock music (*Escape Plan — 10,000 Sorrows*, WASAPI Exclusive 24-bit, **both TX & RX running full DSP V2.3 simultaneously**: 10-band active Cytomic TPT-SVF PEQ + Waves MaxxBass + Harmonic Exciter + 1.5 ms Lookahead Limiter):
 
-| Mode | Sample Rate / Bitrate | Perceptual Score | AW Bark-LSD | L-R Skew | RX Errors / Dropouts |
-|---|---|---:|---:|---:|---:|
-| **LHDC-V5 HQ** | 96 kHz / 900 kbps | **100.0** | 0.00 dB | 0.000 ms | 0 / 0 |
-| **LHDC-V5 SQ** | 48 kHz / 500 kbps | **99.9** | 0.02 dB | 0.000 ms | 0 / 0 |
-| **BLE LC3plus-HR (2 CIS)** | 96 kHz / 400 kbps (24-bit) | **99.6** | 0.04 dB | **0.000 ms** | 0 / 0 |
-| **LDAC HQ** | 48 kHz / 909 kbps | **98.6** | 0.11 dB | 0.000 ms | 0 / 0 |
-| **aptX HD** | 48 kHz / 576 kbps (24-bit) | **98.6** | 0.12 dB | 0.000 ms | 0 / 0 |
-| **BLE LC3 (2 CIS)** | 48 kHz / 192 kbps | **98.4** | 0.14 dB | **0.000 ms** | 0 / 0 |
-| **AAC-LC CBR** | 48 kHz / 320 kbps | **98.3** | 0.14 dB | 0.000 ms | 0 / 0 |
-| **SBC-XQ (Dual-Ch)** | 48 kHz / ~600 kbps | **98.2** | 0.15 dB | 0.000 ms | 0 / 0 |
-| **LDAC HQ** | 96 kHz / 990 kbps | **96.9** | 0.21 dB | 0.000 ms | 0 / 0 |
+| Codec (Heaviest Mode) | Rate / Bitrate | TX Core 0 / Core 1 | TX Codec / DSP (1 ms) | RX Core 0 / Core 1 | RX Codec | Die Temp (TX / RX) |
+|---|---|---:|---:|---:|---:|---:|
+| **LDAC HQ** | 96 kHz / 990 kbps | `65.8% / 61.3%` | `0.72 ms` / `0.36 ms` | `25.5% / 20.0%` | `0.35 ms` | `53.2 / 46.5 °C` |
+| **LHDC-V5 HQ** | 96 kHz / 900 kbps | `65.6% / 62.6%` | `2.61 ms` / `0.27 ms` | `28.9% / 39.9%` | `1.36 ms` | `56.2 / 47.5 °C` |
+| **AAC-LC CBR (Force)** | 48 kHz / 320 kbps | `30.2% / 44.3%` | `7.93 ms` / `0.10 ms` | `12.5% / 48.5%` | `9.30 ms` | `52.2 / 46.5 °C` |
+| **BLE LC3 (2 CIS)** | 48 kHz / 192 kbps | `35.5% / 42.5%` | `3.00 ms` / `0.10 ms` | `21.4% / 18.6%` | `1.02 ms` | `47.2 / 42.5 °C` |
+| **BLE LC3plus-HR (2 CIS)** | 96 kHz / 400 kbps | `51.4% / 53.0%` | `3.73 ms` / `0.22 ms` | `22.0% / 17.2%*` | `1.21 ms*` | `50.2 / 44.5 °C` |
+
+> **Architecture Note:** On TX, Core 0 handles the BT stack + USB Audio + DSP V2.3 while Core 1 runs the audio encoder exclusively, leaving **34%–70% dual-core headroom** even at 96 kHz with full DSP active (`0` TX drops / `0` RX decode errors across LDAC, LHDC-V5, AAC, and BLE LC3).  
+> `*` On RX, `BLE LC3plus-HR 96 kHz` decodes in `1.21 ms` (`17.2%` Core 1) when its decoder stack stays in internal SRAM; with full dual-mode + DSP buffers simultaneously active on RX, the 96 kHz decoder stack spills to PSRAM (optimization planned for next release). Full audio quality measurements are archived in [docs/REAL_MUSIC_CODEC_BENCHMARK.md](docs/REAL_MUSIC_CODEC_BENCHMARK.md).
 
 ---
 
@@ -106,7 +103,7 @@ ESP32S31-BT-Audio-Dongle/
 
 ### Prerequisites
 - **ESP-IDF v6.1.1+** with `esp32s31` target support (`idf.py --list-targets` includes `esp32s31`).
-- Hardware: ESP32-S31 board with 8 MB Flash, 16 MB PSRAM, USB OTG High-Speed PHY, and SK6812/WS2812 status LED (see [docs/硬件情况说明.md](docs/硬件情况说明.md)).
+- Any **ESP32-S31 module / dev board** with 8 MB Flash, 16 MB PSRAM, and USB OTG High-Speed port (status RGB LED is optional). Flash the firmware directly to quickly evaluate the USB Audio Dongle on your own ESP32-S31 board.
 
 ### Build Firmware
 ```bash

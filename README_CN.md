@@ -4,11 +4,9 @@
 
 **基于单颗 ESP32-S31（双核 RISC-V + 16 MB PSRAM + USB HS 480M）的开源高清蓝牙音频 Dongle 固件：集成经典蓝牙 A2DP + BLE Audio（LE Audio TWS 双耳立体声）双模协议栈、最高 96 kHz / 24-bit 全 9 种编解码收发套件、9 模块 Cytomic TPT-SVF 浮点 DSP V2.3 引擎以及免拆 WinUSB IAP 引导程序。**
 
+> **在你的 ESP32-S31 模组上快速体验：** 本仓库目前为**纯固件开源项目**，只需将预编译固件（或源码编译产物）直接烧录到任意带 USB OTG High-Speed、8 MB Flash + 16 MB PSRAM 的 ESP32-S31 模组或开发板上，即可立刻体验完整双模高清蓝牙 USB 音频适配器功能。*（自研 Dongle 硬件 v2.0 正在打样迭代中，硬件资料待定型后再行开源。）*
+>
 > **配套 Windows 原生桌面控制上位机：** [ESP32S31-Audio-Studio](https://github.com/lishuo4096/ESP32S31-Audio-Studio)（实时可视化 DSP 调音台、全编码/码率精调、LE Audio 双模一键开关、托盘电量监控与一键免拆升级，缩入托盘仅占 ~3.5 MB 内存）。
-
-<p align="center">
-  <img src="docs/PCB实拍.jpg" alt="ESP32-S31 USB Audio Dongle 硬件实拍" width="680"/>
-</p>
 
 ---
 
@@ -60,21 +58,20 @@
 
 ---
 
-## 📊 真实音乐端到端回环实测（TX → RX，360 MHz）
+## 📊 真实音乐全开 DSP 双端负载实测（360 MHz，各代表性编码最重档位）
 
-基于真实摇滚曲目高潮段（逃跑计划《一万次悲伤》1:43–2:26，WASAPI Exclusive 24-bit 实录，完整评测见 [docs/REAL_MUSIC_CODEC_BENCHMARK.md](docs/REAL_MUSIC_CODEC_BENCHMARK.md)）：
+测试条件：TX ↔ RX 双板实机回环播放真实密集摇滚片段（逃跑计划《一万次悲伤》高潮段，WASAPI Exclusive 24-bit），**TX 与 RX 双端同步全开 DSP V2.3**（10 段全非零 Cytomic TPT-SVF PEQ + Waves MaxxBass 虚拟低音 + 谐波激励 + 1.5 ms 真前瞻峰值限幅器）：
 
-| 编码模式 | 采样率 / 码率 | 综合听感评分 | AW Bark-LSD | 左右声道偏移 | RX 错误 / 断音 |
-|---|---|---:|---:|---:|---:|
-| **LHDC-V5 HQ** | 96 kHz / 900 kbps | **100.0** | 0.00 dB | 0.000 ms | 0 / 0 |
-| **LHDC-V5 SQ** | 48 kHz / 500 kbps | **99.9** | 0.02 dB | 0.000 ms | 0 / 0 |
-| **BLE LC3plus-HR (2 CIS)** | 96 kHz / 400 kbps (24-bit) | **99.6** | 0.04 dB | **0.000 ms** | 0 / 0 |
-| **LDAC HQ** | 48 kHz / 909 kbps | **98.6** | 0.11 dB | 0.000 ms | 0 / 0 |
-| **aptX HD** | 48 kHz / 576 kbps (24-bit) | **98.6** | 0.12 dB | 0.000 ms | 0 / 0 |
-| **BLE LC3 (2 CIS)** | 48 kHz / 192 kbps | **98.4** | 0.14 dB | **0.000 ms** | 0 / 0 |
-| **AAC-LC CBR** | 48 kHz / 320 kbps | **98.3** | 0.14 dB | 0.000 ms | 0 / 0 |
-| **SBC-XQ (Dual-Ch)** | 48 kHz / ~600 kbps | **98.2** | 0.15 dB | 0.000 ms | 0 / 0 |
-| **LDAC HQ** | 96 kHz / 990 kbps | **96.9** | 0.21 dB | 0.000 ms | 0 / 0 |
+| 编解码（最重档位） | 采样率 / 码率 | TX Core 0 / Core 1 | TX 编码 / DSP (1 ms) | RX Core 0 / Core 1 | RX 解码耗时 | 芯片结温 (TX / RX) |
+|---|---|---:|---:|---:|---:|---:|
+| **LDAC HQ** | 96 kHz / 990 kbps | `65.8% / 61.3%` | `0.72 ms` / `0.36 ms` | `25.5% / 20.0%` | `0.35 ms` | `53.2 / 46.5 °C` |
+| **LHDC-V5 HQ** | 96 kHz / 900 kbps | `65.6% / 62.6%` | `2.61 ms` / `0.27 ms` | `28.9% / 39.9%` | `1.36 ms` | `56.2 / 47.5 °C` |
+| **AAC-LC CBR (Force)** | 48 kHz / 320 kbps | `30.2% / 44.3%` | `7.93 ms` / `0.10 ms` | `12.5% / 48.5%` | `9.30 ms` | `52.2 / 46.5 °C` |
+| **BLE LC3 (2 CIS)** | 48 kHz / 192 kbps | `35.5% / 42.5%` | `3.00 ms` / `0.10 ms` | `21.4% / 18.6%` | `1.02 ms` | `47.2 / 42.5 °C` |
+| **BLE LC3plus-HR (2 CIS)** | 96 kHz / 400 kbps | `51.4% / 53.0%` | `3.73 ms` / `0.22 ms` | `22.0% / 17.2%*` | `1.21 ms*` | `50.2 / 44.5 °C` |
+
+> **双核负载说明**：TX 端采用 Core 0（蓝牙栈 + USB + DSP）与 Core 1（纯编解码）隔离架构，即便在 96 kHz 最高码率 + 全开 DSP 压测下双核仍保留 **34%–70% 算力余量**（LDAC / LHDC-V5 / AAC / BLE LC3 均 0 丢包、0 解码错）。  
+> `*` RX 端 `BLE LC3plus-HR 96 kHz` 在解码栈驻留片内 SRAM 时仅需 `1.21 ms`（Core 1 占 `17.2%`）；当 RX 同时开启完整双模 + DSP 缓冲时 96 kHz 解码栈会溢出至 PSRAM，后续版本将优化 RX 片内 SRAM 布局。完整音质客观实测报告另存于 [docs/REAL_MUSIC_CODEC_BENCHMARK.md](docs/REAL_MUSIC_CODEC_BENCHMARK.md)。
 
 ---
 
@@ -106,7 +103,7 @@ ESP32S31-BT-Audio-Dongle/
 
 ### 环境要求
 - **ESP-IDF v6.1.1+**（支持 `esp32s31` 目标，TinyUSB 与 `led_strip` 由 ESP-IDF Component Manager 自动拉取）。
-- 硬件平台：ESP32-S31 + 8 MB Flash + 16 MB PSRAM + USB HS PHY + SK6812/WS2812 指示灯（详见 [docs/硬件情况说明.md](docs/硬件情况说明.md)）。
+- 任意带有 USB OTG High-Speed 接口、8 MB Flash 与 16 MB PSRAM 的 **ESP32-S31 模组 / 开发板**（RGB 状态灯可选），直接烧录即可快速尝试 USB Dongle 固件。
 
 ### 编译固件
 ```bash
