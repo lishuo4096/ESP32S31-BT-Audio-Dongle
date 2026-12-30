@@ -683,3 +683,48 @@
   - `Xiaomi Speaker-0995` 接入后自动完成 Master 接管并直接锁定 **`LHDC-V5 @ 48000 Hz, 16-bit, 500000 bps (role=MASTER)`**；
   - 1.5 s 后触发 `Proactive HFP AG SLC connect (battery probe): ESP_OK` → 立即收到 **`[HFP-AG] Peer battery -> 100%`**；
   - 连续实测 `codec aac` ↔ `codec lhdc` 及超范围压测 `codec lhdc 96000` 均秒级成功返回 `Codec reconfig status=0` 并安全钳位至 `48 kHz / 16-bit / 500 kbps`，`paniclog` 为空。
+
+### 2026-12-30 13:55 — RX 移植 SigmaDSP 6 点 5 阶 Lagrange ASRC + 256 KB 缓冲 + 抗饱和 DPLL，并修复上位机 `RX_CODECS` 错位
+- **问题现象（用户实机截图与反馈）**：
+  1. RX 连接手机（`E4:AA:E4:BE:16:8C`）跑 LDAC 96 kHz 时，上位机错显示为 `AAC · 96.0 kHz`；
+  2. 正常播放时 `trim_ppm` 在 `-250 ~ +250 ppm` 剧烈震荡；出现 Pop 或点一次「保存到 Flash」后 `trim_ppm` 飙升并长期卡在 `+1000 ~ +1340 ppm`，偶发 Pop。
+- **根因定位（`COM88` 10 秒精密时钟标定 + 源码剖析）**：
+  1. **上位机编码表错位**：[ui/index.html](file:///C:/Users/lishuo/Desktop/Vscode/Embedded/esp-idf/esp32s31_audio_dev/esp32s31_host_app/ui/index.html#L1241) 的 `RX_CODECS` 与 `getLiveRackIoInfo()` 的 RX `map` 均多塞了 `'None'` 导致索引右移 1 位（且 `aptX`/`aptX HD` 顺序相反），把 RX 固件的 `RX_CODEC_LDAC (2)` 错查为 `AAC`；
+  2. **USB 零丢包，真凶是欠阻尼 PI（`ζ = 0.055`）+ 64 KB 浅 Ring + 118 ms Flash 写锁**：实测 USB 微帧速率 `7999.33 uframes/s`（`cap_short=0`），但旧版 PI 环无低通且 `Kp=10, Ki=8.33/s`（阻尼比仅 `0.055`，20× 欠阻尼震荡）；`RX_RING_BYTES=64 KB`（96 kHz 满仓仅 85 ms，目标水位 32 ms）扛不住手机 ±25 ms 蓝牙抖动与 `nvs_commit()` 约 118 ms Flash 擦写停顿，触发 `rx_overruns` / `cap_underruns` Pop 且积压数据导致 DPLL 长时间顶格追赶。
+- **修复内容**：
+  - [audio_backend_a2dp_rx.c](file:///C:/Users/lishuo/Desktop/Vscode/Embedded/esp-idf/esp32s31_audio_dev/esp32s31_a2dp_ble_rx/main/audio_backend_a2dp_rx.c) / [audio_backend_a2dp_rx.h](file:///C:/Users/lishuo/Desktop/Vscode/Embedded/esp-idf/esp32s31_audio_dev/esp32s31_a2dp_ble_rx/main/audio_backend_a2dp_rx.h)：
+    - 将音频 Ring 扩容至 **`256 KB`（Octal PSRAM，96 kHz 满仓 `341 ms`，目标水位 `64 ms`）**，新增 `8 KB` 内部 SRAM USB 输出缓冲与 Core 1 `rx_asrc` 任务（由 USB ISR 驱动同步于 USB SOF 时钟，**ISR 全整型零 FPU `< 2 us`**）；
+    - 移植 `esp32s31_sigmadsp` 的 **IRAM 6 点 5 阶 Lagrange 多项式插值核（`interp6_lagrange_f32`）** + 块内线性步长斜坡，全时吸收 ±2000 ppm 蓝牙时钟漂移，USB Capture 固定发送精确标称包长（96 kHz/24-bit 恒定 `72 B/uframe`）；
+    - DPLL 升级为 **1.5 s EMA 低通 + 临界阻尼 `ζ = 1.02` 抗饱和 PI（`Kp=25 ppm/ms, Ki=0.15 ppm/(ms·s)`）**；
+    - 接入 [audio_dsp.c](file:///C:/Users/lishuo/Desktop/Vscode/Embedded/esp-idf/esp32s31_audio_dev/esp32s31_a2dp_ble_rx/main/audio_dsp.c) `audio_dsp_v2_save_nvs()`：写 Flash 期间冻结 DPLL，并在解除静音前于静音窗内裁剪超出 64 ms 的积压段，零爆音、零延迟暴涨、零 ppm 飙升；
+    - [rx_console.c](file:///C:/Users/lishuo/Desktop/Vscode/Embedded/esp-idf/esp32s31_audio_dev/esp32s31_a2dp_ble_rx/main/rx_console.c) 更新 `ring_cap_b=262144` 并新增 `asrc [on|off]` CLI 调试开关。
+  - [ui/index.html](file:///C:/Users/lishuo/Desktop/Vscode/Embedded/esp-idf/esp32s31_audio_dev/esp32s31_host_app/ui/index.html)：同步对齐 `RX_CODECS` 与 DSP 机架 RX 编码映射表，重编 `ESP32S31_Audio_Studio.exe`（`3055 KB`）及便携包（`810.8 KB`）。
+- **实机验证（`esp32s31_a2dp_ble_rx.bin` `2,548,672 B` -> `ota_0`，`COM88` + 手机 LDAC 96 kHz，✅ PASS）**：
+  - 稳态 `trim` 收敛至 **`-3 ~ +4 ppm`**（相比旧版 `±250 ppm` 压降 ~60×），`USB IN FF` 恒定 **`72..72 B`**；
+  - 实测 96 kHz LDAC + 6 点 Lagrange ASRC：**Core 0 `19.5%` / Core 1 `50.0%`（总 `34.7%`）**；
+  - 在线执行 `dsp save` 写 Flash 全程 **`rx_overruns = 0`、`cap_underruns = 0`、`paniclog` 为空**，水位保持 `52.5 ~ 63.8 ms`，`trim` 无 `+1000 ppm` 飙升。
+
+### 2026-12-30 14:39 — RX ASRC 升级为「条件 71-tap Half-Band + 64×24 Kaiser 多相 Sinc」+ 回收 44 KB 内部 SRAM + Core 0 双核解耦
+- **动机**：6 点 5 阶 Lagrange 在 44.1/48 kHz 高频段（17–20 kHz）存在 `-1.2 ~ -2.0 dB` 滚降与仅 `-35 ~ -55 dB` 镜像抑制，且缺乏降采样抗混叠低通。
+- **架构升级（[audio_backend_a2dp_rx.c](file:///C:/Users/lishuo/Desktop/Vscode/Embedded/esp-idf/esp32s31_audio_dev/esp32s31_a2dp_ble_rx/main/audio_backend_a2dp_rx.c)、[CMakeLists.txt](file:///C:/Users/lishuo/Desktop/Vscode/Embedded/esp-idf/esp32s31_audio_dev/esp32s31_a2dp_ble_rx/main/CMakeLists.txt)、[rx_console.c](file:///C:/Users/lishuo/Desktop/Vscode/Embedded/esp-idf/esp32s31_audio_dev/esp32s31_a2dp_ble_rx/main/rx_console.c)、[audio_ring.c](file:///C:/Users/lishuo/Desktop/Vscode/Embedded/esp-idf/esp32s31_audio_dev/esp32s31_a2dp_ble_rx/main/audio_ring.c)）**：
+  - **Stage 1（条件 2× Half-Band 抽取，`src_rate >= 1.5 * dst_rate` 自动激活）**：71-tap Half-Band Kaiser FIR（`β=9.5`，每声道仅 18 次对称 FMA，`0..20 kHz` 纹波 `±0.001 dB`，阻带 `<= -96.6 dB`）；
+  - **Stage 2（统一连续比 Kaiser 多相 Sinc）**：`64 相位 × 24-tap`（`fc=0.452, β=8.4`，6.1 KB 系数表常驻高速内部 SRAM）+ 双点积输出端相位线性插值 + 块内逐样本步长斜坡，开启 `-O3` + IRAM；全频段 `0..20 kHz` 纹波 `< ±0.008 dB`，高频阻带 `<= -92 dB`；
+  - **内部 SRAM 回收（+44.3 KB）**：将 `rx_console.c` 的 39 KB 冷缓冲（`s_log_ring` 32 KB、`s_evt_ring` 3 KB、`s_vnd_rx/tx` 4 KB）与 `s_hb_buf/s_raw_lr` 迁入 PSRAM，彻底避免 `libldacdec` 回退 PSRAM（实测曾导致解码从 469 us 暴跌至 5,212 us）；
+  - **双核解耦**：`rx_asrc` 任务迁至空闲的 **Core 0（prio 12）**，`audio_ring.c` 补齐 `__sync_synchronize()` 硬件内存屏障，Core 1 专跑编解码与 USB ISR 零抢占。
+- **实机验证（`esp32s31_a2dp_ble_rx.bin` `2,552,832 B` -> `ota_0`，`COM88` LDAC 96 kHz / 24-bit，✅ PASS）**：
+  - 空闲内部 SRAM **`78,951 B`（最低 `44,040 B`）**，比之前翻倍；
+  - LDAC 96 kHz 解码降至 **`avg = 267 us / max = 655 us`（仅占预算 `10.0%`，`errors=0, drops=0`）**；
+  - `64×24` 多相 Sinc ASRC @ 96 kHz 立体声实测 **`avg = 317 us / ms`**（Core 0 仅占 ~31.7%），**`rx_overruns = 0`、`underruns = 0`**、`USB IN FF` 恒定 **`72..72 B`**、芯片温度 `45.5 ℃`、`paniclog` 为空。
+
+### 2026-12-30 15:15 — 独立封装零依赖可复用 `s31_asrc.{h,c}`（Q28 定点相位 + 4× 双累加器 + 采样率自适应阶数），96 kHz ASRC 耗时暴降 4.5× 至 `70 us`（`7.0%`）
+- **可复用独立库（[s31_asrc.h](file:///C:/Users/lishuo/Desktop/Vscode/Embedded/esp-idf/esp32s31_audio_dev/esp32s31_a2dp_ble_rx/main/s31_asrc.h)、[s31_asrc.c](file:///C:/Users/lishuo/Desktop/Vscode/Embedded/esp-idf/esp32s31_audio_dev/esp32s31_a2dp_ble_rx/main/s31_asrc.c)）**：
+  - 纯 C11 零 SDK/RTOS 依赖，同时提供 `s32 interleaved` 与 `f32 planar` 接口，可直接复制到 `esp32s31_sigmadsp` 等后续工程复用；
+  - **Stage 1（自动触发）**：`src_rate >= 1.5 * dst_rate` 时启用 71-tap Half-Band 2× 抽取（`β=9.5`，`±0.0011 dB`，阻带 `-96.6 dB`），全栈局部缓冲零 PSRAM 往返；
+  - **Stage 2（采样率自适应 Kaiser 多相 Sinc，总表仅 11.4 KB 常驻内部 SRAM）**：
+    - `dst_rate <= 50 kHz`（44.1/48 kHz）：`64×32`（`fc=0.472, β=8.4`，`18 kHz = -0.0002 dB`、`20 kHz = -0.19 dB`、`28 kHz` 镜像 `-93.9 dB`）；
+    - `dst_rate > 50 kHz`（88.2/96 kHz）：`64×12`（`fc=0.420, β=8.5`，`20 kHz = -0.0041 dB`、`24 kHz = -0.077 dB`、`76 kHz` 镜像 `-108.7 dB`）；
+  - **RISC-V 单精度 FPU 极致优化**：内循环彻底消除 `double` 软浮点（改纯 32 位 `Q28` 整型相位 + 步长斜坡），双累加器 `4×` 展开打满 `fmadd.s` 流水线。
+- **实机验证（`esp32s31_a2dp_ble_rx.bin` `2,556,160 B` -> `ota_0`，`COM88` 手机 LDAC 96 kHz / 24-bit，✅ PASS）**：
+  - **ASRC 单毫秒耗时**：从 **`317 us`（`31.7%`）暴降至 `70 ~ 73 us`（仅占 Core 0 `7.0%`！加速 4.5×）**；
+  - **LDAC 96 kHz 解码**：`avg = 309 us / max = 678 us`（预算 `11.5%`，`errors=0, drops=0`）；
+  - **内存与稳定性**：空闲内部 SRAM **`68,915 B`**（最低 `33,980 B`），在线 `dsp save` 写 Flash 全程 **`rx_overruns = 0`、`cap_underruns = 0`、`USB IN FF = 72..72 B`、`paniclog` 为空**，水位稳居 `50.5 ~ 75.7 ms`。

@@ -23,6 +23,7 @@
  */
 
 #include "audio_dsp.h"
+#include "audio_backend_a2dp_rx.h"
 
 #include <math.h>
 #include <string.h>
@@ -1714,6 +1715,7 @@ esp_err_t audio_dsp_v2_save_nvs(void)
     /* Smoothly fade audio to silence BEFORE nvs_commit() disables SPI flash cache,
      * so neither BLE Audio (10 ms ISO) nor Classic A2DP emits a 100 ms crackle/pop. */
     s_flash_mute_req = true;
+    audio_backend_a2dp_rx_set_flash_busy(true);
     vTaskDelay(pdMS_TO_TICKS(22));
 
     nvs_handle_t h;
@@ -1724,7 +1726,10 @@ esp_err_t audio_dsp_v2_save_nvs(void)
         nvs_close(h);
     }
 
-    vTaskDelay(pdMS_TO_TICKS(18));
+    /* Wait 35 ms while still muted so queued BT L2CAP burst lands in s_ring, then trim excess backlog */
+    vTaskDelay(pdMS_TO_TICKS(35));
+    audio_backend_a2dp_rx_set_flash_busy(false);
+    vTaskDelay(pdMS_TO_TICKS(10));
     s_flash_mute_req = false;
     return err;
 }

@@ -54,13 +54,13 @@ static SemaphoreHandle_t s_cdc_mtx = NULL;
 #define RX_EVT_RING_CAP 32u
 #define RX_EVT_LINE_LEN 96u
 static portMUX_TYPE s_evt_mux = portMUX_INITIALIZER_UNLOCKED;
-static char         s_evt_ring[RX_EVT_RING_CAP][RX_EVT_LINE_LEN];
+static EXT_RAM_BSS_ATTR char s_evt_ring[RX_EVT_RING_CAP][RX_EVT_LINE_LEN];
 static uint32_t     s_evt_head = 0;
 static uint32_t     s_evt_cnt = 0;
 
 #define CONSOLE_LOG_CAP 32768u
 static portMUX_TYPE s_log_mux = portMUX_INITIALIZER_UNLOCKED;
-static char         s_log_ring[CONSOLE_LOG_CAP];
+static EXT_RAM_BSS_ATTR char s_log_ring[CONSOLE_LOG_CAP];
 static size_t       s_log_head = 0;
 static size_t       s_log_len = 0;
 static vprintf_like_t s_orig_vprintf = NULL;
@@ -323,9 +323,13 @@ static void print_stats(void)
                (unsigned)(cpu.core1_pct_x10 / 10u), (unsigned)(cpu.core1_pct_x10 % 10u),
                (unsigned)(cpu.total_pct_x10 / 10u), (unsigned)(cpu.total_pct_x10 % 10u),
                (unsigned long)cpu.free_internal_b, (unsigned long)cpu.min_internal_b);
-    cli_printf("Audio Ring: used=%lu B rx_frames=%llu rx_overruns=%lu trim=%ld ppm\r\n",
+    cli_printf("Audio Ring: used=%lu / 262144 B rx_frames=%llu rx_overruns=%lu trim=%ld ppm (ASRC=%s%u%s %lu/%lu us)\r\n",
                (unsigned long)rx.ring_used_bytes, (unsigned long long)rx.rx_frames,
-               (unsigned long)rx.rx_overruns, (long)rx.asrc_trim_ppm);
+               (unsigned long)rx.rx_overruns, (long)rx.asrc_trim_ppm,
+               audio_backend_a2dp_rx_get_asrc_enable() ? "ON-64x" : "OFF-async/",
+               (unsigned)(rx.asrc_taps ? rx.asrc_taps : 12u),
+               rx.asrc_hb_active ? "+HB71" : "",
+               (unsigned long)rx.asrc_avg_us, (unsigned long)rx.asrc_max_us);
     cli_printf("UAC2 Cap  : active=%u %lu Hz/%u-bit cap_frames=%llu underruns=%lu\r\n",
                (unsigned)rx.cap_active, (unsigned long)rx.cap_rate_hz, (unsigned)rx.cap_bits,
                (unsigned long long)rx.cap_frames, (unsigned long)rx.cap_underruns);
@@ -467,6 +471,21 @@ static void handle_cdc_command(const char *raw)
             cli_printf("RX VolMode -> dsp (AVRCP/VCS logarithmic gain active, saved to NVS)\r\n");
         } else {
             cli_printf("Usage: volmode [bypass|dsp]\r\n");
+        }
+    } else if (strcmp(cmd, "asrc") == 0 || strncmp(cmd, "asrc ", 5) == 0) {
+        const char *arg = (strlen(cmd) > 5) ? (cmd + 5) : "";
+        while (*arg == ' ') arg++;
+        if (*arg == '\0') {
+            cli_printf("ASRC mode : %s (s31_asrc HB71 + Adaptive 64x32/64x12 Q28 Kaiser Sinc)\r\n",
+                       audio_backend_a2dp_rx_get_asrc_enable() ? "ON" : "OFF (bit-perfect async IN)");
+        } else if (strcasecmp(arg, "on") == 0) {
+            audio_backend_a2dp_rx_set_asrc_enable(true);
+            cli_printf("ASRC -> ON (s31_asrc HB71 + Adaptive 64x32/12 Q28, constant USB packet size)\r\n");
+        } else if (strcasecmp(arg, "off") == 0) {
+            audio_backend_a2dp_rx_set_asrc_enable(false);
+            cli_printf("ASRC -> OFF (bit-perfect same-rate Async IN)\r\n");
+        } else {
+            cli_printf("Usage: asrc [on|off]\r\n");
         }
     } else if (strcmp(cmd, "dsp") == 0 || strncmp(cmd, "dsp ", 4) == 0) {
         const char *arg = (strlen(cmd) > 4) ? (cmd + 4) : "";
@@ -714,8 +733,8 @@ static void handle_cdc_command(const char *raw)
     }
 }
 
-static uint8_t s_vnd_rx[2048];
-static uint8_t s_vnd_tx[2048];
+static EXT_RAM_BSS_ATTR uint8_t s_vnd_rx[2048];
+static EXT_RAM_BSS_ATTR uint8_t s_vnd_tx[2048];
 
 static void process_vendor_iap(void)
 {
@@ -828,7 +847,7 @@ static void process_vendor_iap(void)
         out.tx_pkts_ok       = (uint32_t)rxb.rx_frames;
         out.tx_drops         = dec.dec_errors + dec.pkt_drops + bs.dec_errors;
         out.ring_used_b      = rxb.ring_used_bytes;
-        out.ring_cap_b       = 65536u;
+        out.ring_cap_b       = 262144u;
         memcpy(s_vnd_tx + S31_IAP_HDR_SIZE, &out, sizeof(out));
         plen     = (uint16_t)sizeof(out);
         rep.arg0 = S31_ST_OK;

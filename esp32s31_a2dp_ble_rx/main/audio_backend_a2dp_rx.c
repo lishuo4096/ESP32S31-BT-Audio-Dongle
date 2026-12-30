@@ -1,32 +1,50 @@
 /*
- * A2DP Sink Decoded PCM -> UAC2 USB Capture Audio Backend
+ * A2DP / BLE Audio Sink Decoded PCM -> UAC2 USB Capture Audio Backend
  *
- * Receives 16-bit interleaved stereo PCM from ESP-IDF Bluedroid A2DP Sink
- * and streams it to the UAC2 Capture IN endpoint with:
- *   - 32 ms target ring buffering (64 KB SPSC ring)
- *   - Q24 PI-controlled adaptive linear-interpolation ASRC (+/-400 ppm clock drift tracking)
- *   - 16/24/32-bit sample packing
+ * Architecture (Zero-FPU USB ISR + Core 0 Reusable `s31_asrc` Adaptive Hybrid ASRC):
+ *   1. BT/BLE decoder -> 256 KB SPSC Ring in Octal PSRAM (~341 ms @ 96 kHz, 64 ms prefill)
+ *   2. Core 0 FreeRTOS `rx_asrc` task (USB-SOF paced, FPU-safe, IRAM -O3):
+ *        - Uses standalone `s31_asrc` library:
+ *            * Stage 1 (auto when src >= 1.5*dst): 71-tap Half-Band 2x decimator
+ *            * Stage 2 (adaptive): 64x32 Kaiser Sinc (<=50 kHz) / 64x12 Kaiser Sinc (>50 kHz)
+ *            * Pure 32-bit Q28 phase (zero soft-float double in hot loop) + 4x dual-acc FMA
+ *            * Critically-damped (zeta=1.02) EMA Anti-Windup DPLL + Flash-save silent trim
+ *        - Writes packed 16/24-bit USB frames into an 8 KB internal-SRAM output ring
+ *   3. `tud_audio_tx_done_isr` (Core 1 USB ISR, 100% integer, < 2 us):
+ *        - Drains exact constant nominal USB uframe bytes (72 B @ 96 kHz/24-bit).
  */
 
 #include "audio_backend_a2dp_rx.h"
 #include "audio_dsp.h"
 #include "audio_ring.h"
+#include "s31_asrc.h"
 
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "esp_attr.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
+#include "esp_timer.h"
 #include "nvs.h"
 
 static const char *TAG = "a2dp_rx_be";
 
-#define RX_RING_BYTES       (65536u)  /* Power of two: ~85 ms @ 96k/32b/2ch (frees 64 KB internal SRAM) */
-#define RX_SRC_FRAME_BYTES  (8u)      /* 32-bit (24-bit left-aligned) stereo interleaved */
-#define RX_PREFILL_MS       (32u)
+#define RX_RING_BYTES           (262144u) /* 256 KB PSRAM: ~341 ms @ 96k/32b/2ch */
+#define RX_USB_RING_BYTES       (8192u)   /* 8 KB internal SRAM: ~14 ms packed USB staging */
+#define RX_SRC_FRAME_BYTES      (8u)      /* 32-bit (24-bit left-aligned) stereo interleaved */
+#define RX_PREFILL_MS           (64u)     /* 64 ms underrun headroom + 277 ms overrun headroom @ 96 kHz */
+#define RX_USB_TARGET_MS        (4u)      /* 4 ms packed USB staging target */
+#define RX_ASRC_MAX_BLK_FRAMES  (96u)     /* Max 1 ms block @ 96 kHz */
 
 static audio_ring_t s_ring;
 static uint8_t *s_ring_mem = NULL;
+
+static audio_ring_t s_usb_ring;
+static uint8_t *s_usb_ring_mem = NULL;
+static TaskHandle_t s_asrc_task = NULL;
 
 static audio_format_t s_play_fmt = { .sample_rate = 48000u, .bit_depth = 24u, .channels = 2u, .subslot_bytes = 3u };
 static audio_format_t s_cap_fmt  = { .sample_rate = 48000u, .bit_depth = 24u, .channels = 2u, .subslot_bytes = 3u };
@@ -35,6 +53,14 @@ static audio_volume_state_t s_cap_vol = { .mute = false, .volume_q8_8_db = 0 };
 static volatile bool     s_cap_active = false;
 static volatile bool     s_a2dp_streaming = false;
 static volatile uint32_t s_a2dp_rate_hz = 44100u;
+static volatile bool     s_asrc_enabled = true;
+static volatile bool     s_asrc_hb_active = false;
+static volatile uint8_t  s_asrc_taps = 0u;
+static volatile bool     s_flash_busy = false;
+static volatile bool     s_flash_trim_req = false;
+static volatile uint32_t s_dpll_hold_ms = 0u;
+static volatile bool     s_reset_req = false;
+static volatile uint8_t  s_isr_wake_div = 0u;
 
 /* Optional digital BT volume gain (default bypass = 0 dB bit-perfect for THD/SNR measurements) */
 static volatile bool     s_vol_dsp_en = false;
@@ -46,7 +72,6 @@ static int32_t bt_vol255_to_q15(uint8_t vol, bool mute)
 {
     if (mute || vol == 0u) return 0;
     if (vol >= 255u) return 32768;
-    /* Smooth perceptual taper: -50 dB .. 0 dB across 1..255 */
     const double frac = (double)vol / 255.0;
     const double db = -50.0 * (1.0 - frac);
     int32_t q15 = (int32_t)(pow(10.0, db / 20.0) * 32768.0 + 0.5);
@@ -55,16 +80,13 @@ static int32_t bt_vol255_to_q15(uint8_t vol, bool mute)
     return q15;
 }
 
-static bool     s_prefilled = false;
-static int32_t  s_hist_l[4] = {0, 0, 0, 0};
-static int32_t  s_hist_r[4] = {0, 0, 0, 0};
-static bool     s_have_hist = false;
-static uint32_t s_phase_q24 = 0;
-static int64_t  s_err_int = 0;
-static volatile int32_t s_asrc_trim_ppm = 0;
-static uint32_t s_consec_under = 0;
-static uint32_t s_pi_frame_acc = 0;
-static volatile bool s_reset_req = false;
+/* Reusable ASRC engine instance (exclusively owned by Core 0 rx_asrc_task) */
+static s31_asrc_t s_asrc;
+static bool       s_prefilled = false;
+static uint32_t   s_consec_under = 0;
+static volatile int32_t  s_asrc_trim_ppm = 0;
+static volatile uint32_t s_asrc_avg_us = 0u;
+static volatile uint32_t s_asrc_max_us = 0u;
 
 static volatile uint64_t s_play_frames = 0;
 static volatile uint64_t s_cap_frames = 0;
@@ -101,57 +123,279 @@ static inline void store_sample_s32(uint8_t *dst, int32_t s32, uint8_t subslot_b
     }
 }
 
-static inline int32_t catmull_rom_i32_fixed(int32_t ym1, int32_t y0, int32_t y1, int32_t y2, uint32_t frac_q16)
-{
-    /* Pure integer 24-bit Catmull-Rom cubic interpolation (ZERO FPU, 100% ISR-safe) */
-    const int64_t p0 = (int64_t)(ym1 >> 8);
-    const int64_t p1 = (int64_t)(y0 >> 8);
-    const int64_t p2 = (int64_t)(y1 >> 8);
-    const int64_t p3 = (int64_t)(y2 >> 8);
-    const int64_t t  = (int64_t)frac_q16;
-
-    const int64_t a0 = (-p0 + 3LL * p1 - 3LL * p2 + p3) >> 1;
-    const int64_t a1 = (2LL * p0 - 5LL * p1 + 4LL * p2 - p3) >> 1;
-    const int64_t a2 = (-p0 + p2) >> 1;
-
-    int64_t r = (a0 * t) >> 16;
-    r = ((r + a1) * t) >> 16;
-    r = ((r + a2) * t) >> 16;
-    r += p1;
-
-    if (r > 8388607LL) r = 8388607LL;
-    else if (r < -8388608LL) r = -8388608LL;
-    return (int32_t)(r << 8);
-}
-
 static void reset_asrc_state(void)
 {
+    const uint32_t src_rate = s_a2dp_rate_hz ? s_a2dp_rate_hz : 44100u;
+    const uint32_t dst_rate = s_cap_fmt.sample_rate ? s_cap_fmt.sample_rate : 48000u;
+    s31_asrc_reset(&s_asrc, src_rate, dst_rate);
     s_prefilled = false;
-    s_have_hist = false;
-    s_phase_q24 = 0;
-    s_err_int = 0;
     s_asrc_trim_ppm = 0;
+    s_asrc_hb_active = false;
+    s_asrc_taps = s_asrc.taps;
     s_consec_under = 0;
-    s_pi_frame_acc = 0;
+}
+
+static bool pop_src_frame(int32_t *out_l, int32_t *out_r)
+{
+    int32_t lr[2];
+    if (audio_ring_used(&s_ring) < RX_SRC_FRAME_BYTES) {
+        return false;
+    }
+    if (audio_ring_read(&s_ring, (uint8_t *)lr, RX_SRC_FRAME_BYTES) != RX_SRC_FRAME_BYTES) {
+        return false;
+    }
+    *out_l = lr[0];
+    *out_r = lr[1];
+    return true;
+}
+
+/* Feed `s_asrc` directly from `s_ring` via small internal stack chunks (zero PSRAM scratch!) */
+static void refill_asrc_from_ring(uint32_t need_s2)
+{
+    int32_t raw_chunk[128 * 2]; /* 1024 B on stack (fast Internal SRAM) */
+    for (int iter = 0; iter < 4; iter++) {
+        uint32_t want_raw = s31_asrc_raw_needed_for_stage2(&s_asrc, need_s2);
+        if (want_raw == 0u) break;
+        if (want_raw > 128u) want_raw = 128u;
+        const uint32_t avail_raw = audio_ring_used(&s_ring) / RX_SRC_FRAME_BYTES;
+        if (want_raw > avail_raw) want_raw = avail_raw;
+        if (s_asrc.use_hb) want_raw &= ~1u;
+        if (want_raw == 0u) break;
+        (void)audio_ring_read(&s_ring, (uint8_t *)raw_chunk, want_raw * RX_SRC_FRAME_BYTES);
+        (void)s31_asrc_feed_s32_interleaved(&s_asrc, raw_chunk, want_raw);
+    }
+}
+
+static void synthesize_usb_block(uint8_t *dst, size_t n_frames, const audio_format_t *f)
+{
+    const uint8_t sub = (f->subslot_bytes >= 2u && f->subslot_bytes <= 4u) ? f->subslot_bytes : 3u;
+    const uint8_t ch  = (f->channels >= 1u) ? f->channels : 2u;
+    const uint32_t out_bpf = (uint32_t)ch * sub;
+    const size_t out_bytes = n_frames * out_bpf;
+
+    const uint32_t src_rate = s_a2dp_rate_hz ? s_a2dp_rate_hz : 44100u;
+    const uint32_t dst_rate = f->sample_rate ? f->sample_rate : 48000u;
+    if (s_asrc.src_rate_hz != src_rate || s_asrc.dst_rate_hz != dst_rate) {
+        s31_asrc_reset(&s_asrc, src_rate, dst_rate);
+        s_prefilled = false;
+    }
+    s_asrc_taps = s_asrc.taps;
+    s_asrc_hb_active = (s_asrc_enabled || src_rate != dst_rate) && s_asrc.use_hb;
+
+    const uint32_t used = audio_ring_used(&s_ring);
+    uint32_t target_bytes = ((src_rate * RX_PREFILL_MS) / 1000u) * RX_SRC_FRAME_BYTES;
+    if (target_bytes > (RX_RING_BYTES / 3u)) {
+        target_bytes = RX_RING_BYTES / 3u;
+    }
+
+    if (!s_a2dp_streaming && used < RX_SRC_FRAME_BYTES && s_asrc.s2_cnt < s_asrc.taps) {
+        reset_asrc_state();
+        memset(dst, 0, out_bytes);
+        return;
+    }
+
+    if (!s_prefilled) {
+        if (used < target_bytes) {
+            memset(dst, 0, out_bytes);
+            return;
+        }
+        s31_asrc_reset(&s_asrc, src_rate, dst_rate);
+        s_prefilled = true;
+        s_asrc_trim_ppm = 0;
+        s_consec_under = 0;
+    }
+
+    /* Update critically-damped DPLL (frozen during Flash writes + 400 ms settle holdoff) */
+    bool freeze_dpll = s_flash_busy;
+    if (!freeze_dpll && s_dpll_hold_ms > 0u) {
+        const uint32_t dec = (uint32_t)((n_frames * 1000u) / (dst_rate ? dst_rate : 48000u));
+        const uint32_t step = (dec >= 1u) ? dec : 1u;
+        s_dpll_hold_ms = (s_dpll_hold_ms > step) ? (s_dpll_hold_ms - step) : 0u;
+        freeze_dpll = true;
+    }
+    const uint32_t s2_equiv_bytes = s_asrc.s2_cnt * (s_asrc.use_hb ? (RX_SRC_FRAME_BYTES * 2u) : RX_SRC_FRAME_BYTES);
+    const double bytes_per_ms = ((double)src_rate * (double)RX_SRC_FRAME_BYTES) / 1000.0;
+    const double err_ms = ((double)(used + s2_equiv_bytes) - (double)target_bytes) /
+                          ((bytes_per_ms > 64.0) ? bytes_per_ms : 384.0);
+    const double trim_ppm = s31_asrc_dpll_update(&s_asrc, (uint32_t)n_frames, err_ms, freeze_dpll);
+    s_asrc_trim_ppm = (int32_t)lrint(trim_ppm);
+
+    const bool mute = s_cap_vol.mute;
+    uint32_t peak = s_cap_peak_abs;
+    uint8_t *p = dst;
+
+    /* Optional Bit-Perfect Async IN bypass (`asrc off` and same rate) */
+    if (!s_asrc_enabled && src_rate == dst_rate) {
+        for (size_t i = 0; i < n_frames; i++) {
+            int32_t out_l = 0, out_r = 0;
+            if (!pop_src_frame(&out_l, &out_r)) {
+                if (s_a2dp_streaming) {
+                    s_cap_underruns++;
+                    s_consec_under++;
+                    const uint32_t under_thresh = (dst_rate / 50u) ? (dst_rate / 50u) : 960u;
+                    if (s_consec_under >= under_thresh) {
+                        reset_asrc_state();
+                        memset(p, 0, (n_frames - i) * out_bpf);
+                        return;
+                    }
+                }
+                out_l = 0;
+                out_r = 0;
+            } else {
+                s_consec_under = 0;
+            }
+            if (mute) {
+                out_l = 0;
+                out_r = 0;
+            } else {
+                const uint32_t pl = abs_i32(out_l) >> 16;
+                const uint32_t pr = abs_i32(out_r) >> 16;
+                if (pl > peak) peak = pl;
+                if (pr > peak) peak = pr;
+            }
+            store_sample_s32(p, out_l, sub, f->bit_depth);
+            if (ch >= 2u) {
+                store_sample_s32(p + sub, out_r, sub, f->bit_depth);
+            }
+            p += out_bpf;
+        }
+        s_cap_peak_abs = peak;
+        return;
+    }
+
+    const int64_t t0 = esp_timer_get_time();
+
+    const uint32_t need_s2 = s31_asrc_stage2_needed(&s_asrc, (uint32_t)n_frames, trim_ppm);
+    refill_asrc_from_ring(need_s2);
+
+    int32_t out_lr[RX_ASRC_MAX_BLK_FRAMES * 2u];
+    if (!s31_asrc_process_s32_interleaved(&s_asrc, out_lr, (uint32_t)n_frames, trim_ppm)) {
+        if (s_a2dp_streaming) {
+            s_cap_underruns += (uint32_t)n_frames;
+            s_consec_under += (uint32_t)n_frames;
+            const uint32_t under_thresh = (dst_rate / 50u) ? (dst_rate / 50u) : 960u;
+            if (s_consec_under >= under_thresh) {
+                reset_asrc_state();
+            }
+        }
+        memset(dst, 0, out_bytes);
+        return;
+    }
+    s_consec_under = 0;
+
+    for (size_t i = 0; i < n_frames; i++) {
+        int32_t ol = mute ? 0 : out_lr[2u * i];
+        int32_t or_ = mute ? 0 : out_lr[2u * i + 1u];
+        if (!mute) {
+            const uint32_t pkl = abs_i32(ol) >> 16;
+            const uint32_t pkr = abs_i32(or_) >> 16;
+            if (pkl > peak) peak = pkl;
+            if (pkr > peak) peak = pkr;
+        }
+        store_sample_s32(p, ol, sub, f->bit_depth);
+        if (ch >= 2u) {
+            store_sample_s32(p + sub, or_, sub, f->bit_depth);
+        }
+        p += out_bpf;
+    }
+
+    const uint32_t dt = (uint32_t)(esp_timer_get_time() - t0);
+    const uint32_t prev_avg = s_asrc_avg_us;
+    s_asrc_avg_us = (prev_avg == 0u) ? dt : ((prev_avg * 15u + dt) >> 4);
+    if (dt > s_asrc_max_us) {
+        s_asrc_max_us = dt;
+    }
+    s_cap_peak_abs = peak;
+}
+
+static void rx_asrc_task(void *arg)
+{
+    (void)arg;
+    static uint8_t blk_buf[RX_ASRC_MAX_BLK_FRAMES * 2u * 4u];
+
+    while (1) {
+        (void)ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(5));
+
+        if (s_reset_req) {
+            if (s_ring_mem) {
+                const uint32_t stale = audio_ring_used(&s_ring);
+                if (stale > 0u) {
+                    audio_ring_drop(&s_ring, stale);
+                }
+            }
+            if (s_usb_ring_mem) {
+                audio_ring_reset(&s_usb_ring);
+            }
+            reset_asrc_state();
+            s_reset_req = false;
+        }
+
+        if (s_flash_trim_req && s_ring_mem) {
+            s_flash_trim_req = false;
+            const uint32_t src_rate = s_a2dp_rate_hz ? s_a2dp_rate_hz : 44100u;
+            uint32_t target_bytes = ((src_rate * RX_PREFILL_MS) / 1000u) * RX_SRC_FRAME_BYTES;
+            if (target_bytes > (RX_RING_BYTES / 3u)) target_bytes = RX_RING_BYTES / 3u;
+            const uint32_t used = audio_ring_used(&s_ring);
+            if (used > target_bytes) {
+                const uint32_t drop = (used - target_bytes) & ~(uint32_t)(RX_SRC_FRAME_BYTES - 1u);
+                if (drop > 0u) {
+                    audio_ring_drop(&s_ring, drop);
+                }
+            }
+            s31_asrc_dpll_clear_transient(&s_asrc);
+        }
+
+        if (!s_cap_active || !s_ring_mem || !s_usb_ring_mem) {
+            continue;
+        }
+
+        const audio_format_t f = s_cap_fmt;
+        const uint32_t dst_rate = f.sample_rate ? f.sample_rate : 48000u;
+        const uint8_t sub = (f.subslot_bytes >= 2u && f.subslot_bytes <= 4u) ? f.subslot_bytes : 3u;
+        const uint8_t ch  = (f.channels >= 1u) ? f.channels : 2u;
+        const uint32_t out_bpf = (uint32_t)ch * sub;
+        uint32_t blk_frames = dst_rate / 1000u;
+        if (blk_frames < 16u) blk_frames = 16u;
+        if (blk_frames > RX_ASRC_MAX_BLK_FRAMES) blk_frames = RX_ASRC_MAX_BLK_FRAMES;
+        const uint32_t blk_bytes = blk_frames * out_bpf;
+        const uint32_t target_usb_bytes = blk_bytes * RX_USB_TARGET_MS;
+
+        int guard = 0;
+        while (s_cap_active && !s_reset_req && guard++ < 8 &&
+               audio_ring_used(&s_usb_ring) < target_usb_bytes &&
+               audio_ring_free(&s_usb_ring) >= blk_bytes) {
+            synthesize_usb_block(blk_buf, blk_frames, &f);
+            audio_ring_write(&s_usb_ring, blk_buf, blk_bytes);
+        }
+    }
 }
 
 static esp_err_t be_init(void)
 {
+    s31_asrc_init_tables();
+
     if (s_ring_mem == NULL) {
-        /* Place 64 KB PCM ring in Octal PSRAM (matching TX) to keep internal SRAM free for LC3/LDAC/LHDC decoders */
         s_ring_mem = heap_caps_malloc(RX_RING_BYTES, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
         if (s_ring_mem == NULL) {
             s_ring_mem = heap_caps_malloc(RX_RING_BYTES, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
         }
         if (s_ring_mem == NULL) {
-            s_ring_mem = malloc(RX_RING_BYTES);
+            return ESP_ERR_NO_MEM;
         }
-        if (s_ring_mem == NULL) {
+    }
+    if (s_usb_ring_mem == NULL) {
+        s_usb_ring_mem = heap_caps_malloc(RX_USB_RING_BYTES, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+        if (s_usb_ring_mem == NULL) {
+            s_usb_ring_mem = heap_caps_malloc(RX_USB_RING_BYTES, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        }
+        if (s_usb_ring_mem == NULL) {
             return ESP_ERR_NO_MEM;
         }
     }
     audio_ring_init(&s_ring, s_ring_mem, RX_RING_BYTES);
+    audio_ring_init(&s_usb_ring, s_usb_ring_mem, RX_USB_RING_BYTES);
     reset_asrc_state();
+
     {
         nvs_handle_t h = 0;
         if (nvs_open("rx_cfg", NVS_READONLY, &h) == ESP_OK) {
@@ -162,8 +406,17 @@ static esp_err_t be_init(void)
             nvs_close(h);
         }
     }
-    ESP_LOGI(TAG, "A2DP RX -> UAC2 Capture backend ready (%u B ring, ASRC PI, volmode=%s)",
-             (unsigned)RX_RING_BYTES, s_vol_dsp_en ? "dsp" : "bypass");
+
+    if (s_asrc_task == NULL) {
+        /* 6144 B stack on Core 0 holds 1 KB raw chunk + 1.5 KB HB71 stack scratch comfortably */
+        if (xTaskCreatePinnedToCore(rx_asrc_task, "rx_asrc", 6144, NULL, 12, &s_asrc_task, 0) != pdPASS) {
+            ESP_LOGE(TAG, "Failed to create rx_asrc task");
+            return ESP_FAIL;
+        }
+    }
+
+    ESP_LOGI(TAG, "A2DP RX -> UAC2 Capture ready (%u KB PSRAM ring, s31_asrc HB71+Adaptive 64x32/12 Q28, vol=%s)",
+             (unsigned)(RX_RING_BYTES / 1024u), s_vol_dsp_en ? "dsp" : "bypass");
     return ESP_OK;
 }
 
@@ -172,6 +425,10 @@ static void be_deinit(void)
     if (s_ring_mem) {
         free(s_ring_mem);
         s_ring_mem = NULL;
+    }
+    if (s_usb_ring_mem) {
+        free(s_usb_ring_mem);
+        s_usb_ring_mem = NULL;
     }
 }
 
@@ -187,6 +444,10 @@ static esp_err_t be_set_cap_format(const audio_format_t *fmt)
 {
     if (fmt) {
         s_cap_fmt = *fmt;
+        s_reset_req = true;
+        if (s_asrc_task) {
+            xTaskNotifyGive(s_asrc_task);
+        }
     }
     return ESP_OK;
 }
@@ -200,8 +461,8 @@ static void be_set_cap_active(bool active)
 {
     s_cap_active = active;
     s_reset_req = true;
-    if (!active) {
-        reset_asrc_state();
+    if (s_asrc_task) {
+        xTaskNotifyGive(s_asrc_task);
     }
 }
 
@@ -229,214 +490,54 @@ static size_t be_play_consume_pcm(const uint8_t *data, size_t bytes, const audio
     return bytes;
 }
 
-static bool pop_src_frame(int32_t *out_l, int32_t *out_r)
-{
-    int32_t lr[2];
-    if (audio_ring_used(&s_ring) < RX_SRC_FRAME_BYTES) {
-        return false;
-    }
-    if (audio_ring_read(&s_ring, (uint8_t *)lr, RX_SRC_FRAME_BYTES) != RX_SRC_FRAME_BYTES) {
-        return false;
-    }
-    *out_l = lr[0];
-    *out_r = lr[1];
-    return true;
-}
-
-static void update_pi_trim(uint32_t n_frames, uint32_t src_rate, uint32_t dst_rate, uint32_t used, uint32_t target_bytes)
-{
-    uint32_t pi_period = dst_rate / 1000u;
-    if (pi_period < 16u) pi_period = 16u;
-    s_pi_frame_acc += n_frames;
-    if (s_pi_frame_acc >= pi_period) {
-        s_pi_frame_acc -= pi_period;
-        const int64_t bytes_per_ms = (int64_t)((src_rate * RX_SRC_FRAME_BYTES) / 1000u);
-        const int64_t safe_bpms = (bytes_per_ms > 0) ? bytes_per_ms : 384;
-        const int64_t err_bytes = (int64_t)used - (int64_t)target_bytes;
-        s_err_int += err_bytes;
-        const int64_t int_lim = safe_bpms * 120000LL;
-        if (s_err_int > int_lim) s_err_int = int_lim;
-        if (s_err_int < -int_lim) s_err_int = -int_lim;
-
-        /* 10 ppm per ms proportional + 1 ppm per (100 ms*s) integral, max +/-1500 ppm */
-        int32_t trim_ppm = (int32_t)((err_bytes * 10LL) / safe_bpms + (s_err_int / (safe_bpms * 120LL)));
-        if (trim_ppm > 1500) trim_ppm = 1500;
-        if (trim_ppm < -1500) trim_ppm = -1500;
-        s_asrc_trim_ppm = trim_ppm;
-    }
-}
-
-static size_t be_cap_produce_pcm(uint8_t *dst, size_t max_bytes, const audio_format_t *fmt)
+/* Called from Core 1 USB ISO IN ISR (tud_audio_tx_done_isr): 100% integer, ZERO FPU, < 2 us */
+static size_t IRAM_ATTR be_cap_produce_pcm(uint8_t *dst, size_t max_bytes, const audio_format_t *fmt)
 {
     const audio_format_t *f = fmt ? fmt : &s_cap_fmt;
-    const uint8_t sub = (f->subslot_bytes >= 2u && f->subslot_bytes <= 4u) ? f->subslot_bytes : 2u;
+    const uint8_t sub = (f->subslot_bytes >= 2u && f->subslot_bytes <= 4u) ? f->subslot_bytes : 3u;
     const uint8_t ch  = (f->channels >= 1u) ? f->channels : 2u;
     const uint32_t out_bpf = (uint32_t)ch * sub;
     const size_t n_frames = max_bytes / out_bpf;
     const size_t out_bytes = n_frames * out_bpf;
-    if (out_bytes == 0u || s_ring_mem == NULL) {
+    if (out_bytes == 0u || s_usb_ring_mem == NULL) {
         return 0u;
     }
 
     if (s_reset_req) {
-        s_reset_req = false;
-        const uint32_t stale = audio_ring_used(&s_ring);
-        if (stale > 0u) {
-            audio_ring_drop(&s_ring, stale);
-        }
-        reset_asrc_state();
-    }
-
-    const uint32_t src_rate = s_a2dp_rate_hz ? s_a2dp_rate_hz : 44100u;
-    const uint32_t dst_rate = f->sample_rate ? f->sample_rate : 48000u;
-    const uint32_t used = audio_ring_used(&s_ring);
-    uint32_t target_bytes = ((src_rate * RX_PREFILL_MS) / 1000u) * RX_SRC_FRAME_BYTES;
-    if (target_bytes > (RX_RING_BYTES / 2u)) {
-        target_bytes = RX_RING_BYTES / 2u;
-    }
-
-    if (!s_a2dp_streaming && used < RX_SRC_FRAME_BYTES) {
-        reset_asrc_state();
         memset(dst, 0, out_bytes);
         s_cap_frames += n_frames;
+        if (s_asrc_task != NULL) {
+            BaseType_t hp = pdFALSE;
+            vTaskNotifyGiveFromISR(s_asrc_task, &hp);
+            if (hp == pdTRUE) portYIELD_FROM_ISR();
+        }
         return out_bytes;
     }
 
-    if (!s_prefilled) {
-        if (used < target_bytes) {
-            memset(dst, 0, out_bytes);
-            s_cap_frames += n_frames;
-            return out_bytes;
+    const uint32_t avail = audio_ring_used(&s_usb_ring);
+    if (avail >= out_bytes) {
+        (void)audio_ring_read(&s_usb_ring, dst, (uint32_t)out_bytes);
+    } else {
+        if (avail > 0u) {
+            (void)audio_ring_read(&s_usb_ring, dst, avail);
         }
-        s_prefilled = true;
-        s_have_hist = false;
-        s_phase_q24 = 0;
-        s_err_int = 0;
-        s_asrc_trim_ppm = 0;
-        s_consec_under = 0;
+        memset(dst + avail, 0, out_bytes - avail);
     }
-
-    update_pi_trim((uint32_t)n_frames, src_rate, dst_rate, used, target_bytes);
-
-    const bool mute = s_cap_vol.mute;
-    uint32_t peak = s_cap_peak_abs;
-    uint8_t *p = dst;
-
-    /*
-     * Fast Path (Same Rate): TRUE BIT-PERFECT ASYNC IN!
-     * Rate locking is performed cleanly by varying USB ISO IN packet length
-     * (N-1 / N / N+1 frames per uframe) using s_asrc_trim_ppm, with ZERO sample interpolation.
-     */
-    if (src_rate == dst_rate) {
-        for (size_t i = 0; i < n_frames; i++) {
-            int32_t out_l = 0, out_r = 0;
-            if (!pop_src_frame(&out_l, &out_r)) {
-                if (s_a2dp_streaming) {
-                    s_cap_underruns++;
-                    s_consec_under++;
-                    const uint32_t under_thresh = (dst_rate / 100u) ? (dst_rate / 100u) : 480u;
-                    if (s_consec_under >= under_thresh) {
-                        reset_asrc_state();
-                        if (i < n_frames) {
-                            memset(p, 0, (n_frames - i) * out_bpf);
-                        }
-                        s_cap_frames += n_frames;
-                        return out_bytes;
-                    }
-                }
-                out_l = 0;
-                out_r = 0;
-            } else {
-                s_consec_under = 0;
-            }
-
-            if (mute) {
-                out_l = 0;
-                out_r = 0;
-            } else {
-                const uint32_t pl = abs_i32(out_l) >> 16;
-                const uint32_t pr = abs_i32(out_r) >> 16;
-                if (pl > peak) peak = pl;
-                if (pr > peak) peak = pr;
-            }
-
-            store_sample_s32(p, out_l, sub, f->bit_depth);
-            if (ch >= 2u) {
-                store_sample_s32(p + sub, out_r, sub, f->bit_depth);
-            }
-            p += out_bpf;
-        }
-        s_cap_peak_abs = peak;
-        s_cap_frames += n_frames;
-        return out_bytes;
-    }
-
-    /* Cross-Rate Fallback: 4-point Catmull-Rom Cubic Hermite Resampler */
-    if (!s_have_hist) {
-        int32_t l0 = 0, r0 = 0, l1 = 0, r1 = 0, l2 = 0, r2 = 0;
-        if (!pop_src_frame(&l0, &r0) || !pop_src_frame(&l1, &r1) || !pop_src_frame(&l2, &r2)) {
-            reset_asrc_state();
-            memset(dst, 0, out_bytes);
-            s_cap_frames += n_frames;
-            return out_bytes;
-        }
-        s_hist_l[0] = l0; s_hist_l[1] = l0; s_hist_l[2] = l1; s_hist_l[3] = l2;
-        s_hist_r[0] = r0; s_hist_r[1] = r0; s_hist_r[2] = r1; s_hist_r[3] = r2;
-        s_have_hist = true;
-    }
-
-    const int32_t trim_ppm = s_asrc_trim_ppm;
-    const uint64_t base_step_q24 = ((uint64_t)src_rate << 24) / dst_rate;
-    const int64_t delta_q24 = ((int64_t)base_step_q24 * (int64_t)trim_ppm) / 1000000LL;
-    const uint32_t step_q24 = (uint32_t)((int64_t)base_step_q24 + delta_q24);
-
-    for (size_t i = 0; i < n_frames; i++) {
-        while (s_phase_q24 >= (1u << 24)) {
-            s_phase_q24 -= (1u << 24);
-            s_hist_l[0] = s_hist_l[1]; s_hist_l[1] = s_hist_l[2]; s_hist_l[2] = s_hist_l[3];
-            s_hist_r[0] = s_hist_r[1]; s_hist_r[1] = s_hist_r[2]; s_hist_r[2] = s_hist_r[3];
-            if (!pop_src_frame(&s_hist_l[3], &s_hist_r[3])) {
-                s_hist_l[3] = s_hist_l[2];
-                s_hist_r[3] = s_hist_r[2];
-                if (s_a2dp_streaming) {
-                    s_cap_underruns++;
-                    s_consec_under++;
-                    const uint32_t under_thresh = (dst_rate / 100u) ? (dst_rate / 100u) : 480u;
-                    if (s_consec_under >= under_thresh) {
-                        reset_asrc_state();
-                        if (i < n_frames) {
-                            memset(p, 0, (n_frames - i) * out_bpf);
-                        }
-                        s_cap_frames += n_frames;
-                        return out_bytes;
-                    }
-                }
-                break;
-            }
-            s_consec_under = 0;
-        }
-
-        int32_t out_l = 0, out_r = 0;
-        if (!mute) {
-            const uint32_t frac_q16 = (s_phase_q24 >> 8) & 0xFFFFu;
-            out_l = catmull_rom_i32_fixed(s_hist_l[0], s_hist_l[1], s_hist_l[2], s_hist_l[3], frac_q16);
-            out_r = catmull_rom_i32_fixed(s_hist_r[0], s_hist_r[1], s_hist_r[2], s_hist_r[3], frac_q16);
-            const uint32_t pl = abs_i32(out_l) >> 16;
-            const uint32_t pr = abs_i32(out_r) >> 16;
-            if (pl > peak) peak = pl;
-            if (pr > peak) peak = pr;
-        }
-
-        store_sample_s32(p, out_l, sub, f->bit_depth);
-        if (ch >= 2u) {
-            store_sample_s32(p + sub, out_r, sub, f->bit_depth);
-        }
-        p += out_bpf;
-        s_phase_q24 += step_q24;
-    }
-
-    s_cap_peak_abs = peak;
     s_cap_frames += n_frames;
+
+    const uint32_t dst_rate = f->sample_rate ? f->sample_rate : 48000u;
+    const uint32_t target_usb_bytes = ((dst_rate / 1000u) * out_bpf) * RX_USB_TARGET_MS;
+    const uint32_t rem = (avail > out_bytes) ? (avail - (uint32_t)out_bytes) : 0u;
+    if (s_asrc_task != NULL && (rem < target_usb_bytes)) {
+        s_isr_wake_div++;
+        if (s_isr_wake_div >= 4u || rem < (target_usb_bytes / 2u)) {
+            s_isr_wake_div = 0u;
+            BaseType_t hp = pdFALSE;
+            vTaskNotifyGiveFromISR(s_asrc_task, &hp);
+            if (hp == pdTRUE) portYIELD_FROM_ISR();
+        }
+    }
+
     return out_bytes;
 }
 
@@ -482,7 +583,7 @@ void audio_backend_register(const audio_backend_ops_t *ops)
 
 esp_err_t audio_backend_init(void)
 {
-    return (s_ops && s_ops->init) ? s_ops->init() : ESP_ERR_INVALID_STATE;
+    return (s_ops && s_ops->init) ? s_ops->init() : ESP_OK;
 }
 
 void audio_backend_deinit(void)
@@ -562,6 +663,9 @@ void audio_backend_a2dp_rx_set_rate(uint32_t sample_rate_hz)
         if (s_a2dp_rate_hz != sample_rate_hz) {
             s_a2dp_rate_hz = sample_rate_hz;
             s_reset_req = true;
+            if (s_asrc_task) {
+                xTaskNotifyGive(s_asrc_task);
+            }
         }
     }
 }
@@ -571,8 +675,10 @@ void audio_backend_a2dp_rx_set_vol_dsp_mode(bool enable_dsp)
     s_vol_dsp_en = enable_dsp;
     nvs_handle_t h = 0;
     if (nvs_open("rx_cfg", NVS_READWRITE, &h) == ESP_OK) {
+        audio_backend_a2dp_rx_set_flash_busy(true);
         (void)nvs_set_u8(h, "vol_dsp", enable_dsp ? 1u : 0u);
         (void)nvs_commit(h);
+        audio_backend_a2dp_rx_set_flash_busy(false);
         nvs_close(h);
     }
 }
@@ -580,6 +686,34 @@ void audio_backend_a2dp_rx_set_vol_dsp_mode(bool enable_dsp)
 bool audio_backend_a2dp_rx_get_vol_dsp_mode(void)
 {
     return s_vol_dsp_en;
+}
+
+void audio_backend_a2dp_rx_set_flash_busy(bool busy)
+{
+    if (busy) {
+        s_flash_busy = true;
+    } else {
+        s_flash_trim_req = true;
+        s_dpll_hold_ms = 400u;
+        s_flash_busy = false;
+        if (s_asrc_task) {
+            xTaskNotifyGive(s_asrc_task);
+        }
+    }
+}
+
+void audio_backend_a2dp_rx_set_asrc_enable(bool enable)
+{
+    s_asrc_enabled = enable;
+    s_reset_req = true;
+    if (s_asrc_task) {
+        xTaskNotifyGive(s_asrc_task);
+    }
+}
+
+bool audio_backend_a2dp_rx_get_asrc_enable(void)
+{
+    return s_asrc_enabled;
 }
 
 void audio_backend_a2dp_rx_set_bt_volume(uint8_t vol_0_255, bool mute)
@@ -598,6 +732,9 @@ void audio_backend_a2dp_rx_set_streaming(bool streaming)
     s_a2dp_streaming = streaming;
     if (!streaming && s_ring_mem) {
         s_reset_req = true;
+        if (s_asrc_task) {
+            xTaskNotifyGive(s_asrc_task);
+        }
     }
 }
 
@@ -656,7 +793,7 @@ void audio_backend_a2dp_rx_push_pcm(const uint8_t *data, size_t bytes)
 
 int32_t audio_backend_a2dp_rx_get_async_trim_ppm(uint32_t cap_rate_hz)
 {
-    if (!s_a2dp_streaming || !s_prefilled) {
+    if (s_asrc_enabled || !s_a2dp_streaming || !s_prefilled) {
         return 0;
     }
     const uint32_t src_rate = s_a2dp_rate_hz ? s_a2dp_rate_hz : 44100u;
@@ -680,6 +817,10 @@ void audio_backend_a2dp_rx_get_info(a2dp_rx_backend_info_t *out)
     out->cap_rate_hz = s_cap_fmt.sample_rate;
     out->cap_bits = s_cap_fmt.bit_depth;
     out->asrc_trim_ppm = s_asrc_trim_ppm;
+    out->asrc_avg_us = s_asrc_avg_us;
+    out->asrc_max_us = s_asrc_max_us;
+    out->asrc_taps = s_asrc_taps;
+    out->asrc_hb_active = s_asrc_hb_active;
     out->a2dp_streaming = s_a2dp_streaming;
     out->cap_active = s_cap_active;
 }

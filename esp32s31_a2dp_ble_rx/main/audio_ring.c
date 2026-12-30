@@ -68,7 +68,7 @@ uint32_t audio_ring_write(audio_ring_t *r, const uint8_t *src, uint32_t len)
         memcpy(r->buf, src + first, n - first);
     }
 
-    __asm__ volatile("" ::: "memory");
+    __sync_synchronize();
     r->wr_abs = wr + n;
     return n;
 }
@@ -93,7 +93,7 @@ uint32_t audio_ring_read(audio_ring_t *r, uint8_t *dst, uint32_t len)
         memcpy(dst + first, r->buf, n - first);
     }
 
-    __asm__ volatile("" ::: "memory");
+    __sync_synchronize();
     r->rd_abs = rd + n;
     return n;
 }
@@ -106,7 +106,7 @@ uint32_t audio_ring_drop(audio_ring_t *r, uint32_t len)
     const uint32_t wr   = r->wr_abs;
     const uint32_t rd   = r->rd_abs;
     const uint32_t n    = min_u32(len, wr - rd);
-    __asm__ volatile("" ::: "memory");
+    __sync_synchronize();
     r->rd_abs = rd + n;
     return n;
 }

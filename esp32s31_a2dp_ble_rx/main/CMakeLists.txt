@@ -8,6 +8,7 @@ idf_component_register(
         "uac2_diag.c"
         "uac2_led.c"
         "audio_ring.c"
+        "s31_asrc.c"
         "audio_backend_a2dp_rx.c"
         "audio_decoder_pipeline.c"
         "audio_dsp.c"
@@ -45,7 +46,7 @@ idf_component_register(
 # Expose main/tusb_config.h to espressif/tinyusb component
 idf_component_get_property(tusb_lib espressif__tinyusb COMPONENT_LIB)
 target_include_directories(${tusb_lib} PRIVATE "${CMAKE_CURRENT_LIST_DIR}")
-set_source_files_properties("audio_dsp.c" PROPERTIES COMPILE_OPTIONS "-O3")
+set_source_files_properties("audio_dsp.c" "audio_backend_a2dp_rx.c" "s31_asrc.c" PROPERTIES COMPILE_OPTIONS "-O3")
 
 target_link_libraries(${COMPONENT_LIB} INTERFACE
     "-Wl,--wrap=esp_panic_handler"

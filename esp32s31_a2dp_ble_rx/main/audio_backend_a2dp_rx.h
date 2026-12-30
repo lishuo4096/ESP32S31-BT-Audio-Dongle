@@ -22,6 +22,10 @@ typedef struct {
     uint32_t cap_rate_hz;
     uint8_t  cap_bits;
     int32_t  asrc_trim_ppm;
+    uint32_t asrc_avg_us;
+    uint32_t asrc_max_us;
+    uint8_t  asrc_taps;
+    bool     asrc_hb_active;
     bool     a2dp_streaming;
     bool     cap_active;
 } a2dp_rx_backend_info_t;
@@ -34,6 +38,9 @@ void audio_backend_a2dp_rx_get_info(a2dp_rx_backend_info_t *out);
 void audio_backend_a2dp_rx_set_vol_dsp_mode(bool enable_dsp);
 bool audio_backend_a2dp_rx_get_vol_dsp_mode(void);
 void audio_backend_a2dp_rx_set_bt_volume(uint8_t vol_0_255, bool mute);
+void audio_backend_a2dp_rx_set_flash_busy(bool busy);
+void audio_backend_a2dp_rx_set_asrc_enable(bool enable);
+bool audio_backend_a2dp_rx_get_asrc_enable(void);
 
 #ifdef __cplusplus
 }
